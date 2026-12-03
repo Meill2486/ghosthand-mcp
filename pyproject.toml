@@ -1,14 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "ghosthand-mcp"
 version = "0.1.0"
 description = "Lightweight AsyncSSH MCP Server for Windows local AI agents targeting Linux remote hosts"
 readme = "README.md"
 requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "anyio>=4.5",
     "asyncssh>=2.24,<3",
     "mcp>=1.30,<2",
 ]
+
+[project.urls]
+Repository = "https://github.com/Meill2486/ghosthand-mcp"
 
 [project.optional-dependencies]
 dev = [

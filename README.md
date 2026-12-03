@@ -178,3 +178,7 @@ REMOTE_PROJECT_ROOT = "/srv/project"
 .\.venv\Scripts\python.exe -c "import asyncssh, server; from mcp.server.fastmcp import FastMCP"
 .\.venv\Scripts\python.exe -m pytest -q
 ```
+
+## 许可证
+
+[MIT License](LICENSE)
