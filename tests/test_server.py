@@ -820,11 +820,12 @@ async def test_unknown_tool_argument_rejected_before_ssh(remote, name, arguments
     sftp.open.assert_not_called()
 
 
-async def test_stdio_lists_four_tools(tmp_path):
+async def test_stdio_lists_four_tools(project_env):
+    (project_env / ".ghosthand.env").write_text("SSH_MCP_ENABLE_SUDO=1\n")
     params = StdioServerParameters(
         command=sys.executable,
         args=[str(PROJECT_DIR / "server.py")],
-        cwd=tmp_path,
+        cwd=project_env,
         env={
             "SSH_HOST": "example.invalid",
             "SSH_USER": "developer",
@@ -850,6 +851,34 @@ async def test_stdio_lists_four_tools(tmp_path):
             assert invalid.isError
             assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
             assert invalid.structuredContent["details"]["cwd"] == "."
+
+
+async def test_stdio_lists_sudo_guidance_when_enabled(project_env):
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(PROJECT_DIR / "server.py")],
+        cwd=project_env,
+        env={"SSH_MCP_ENABLE_SUDO": "1"},
+    )
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+
+    descriptions = {tool.name: tool.description for tool in tools.tools}
+    assert set(descriptions) == {
+        "ssh_exec", "ssh_search", "ssh_read_file", "ssh_write_file", "ssh_sudo_exec",
+    }
+    for phrase in (
+        "argv as an argument array", "first item is the absolute path to the executable",
+        "Only this tool requires the MCP server process", "Windows with an interactive desktop",
+        "Linux or WSL cannot display the approval window", "Each approval covers one command",
+        "review the command in the local Windows approval window", "enter their password only there",
+        "Never include the password in chat, tool arguments, or the command",
+        "process_state=unknown", "read-only check of the remote state before deciding whether to retry",
+        "Never retry automatically",
+    ):
+        assert phrase in descriptions["ssh_sudo_exec"]
 
 
 async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):

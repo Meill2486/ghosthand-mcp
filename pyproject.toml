@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ghosthand-mcp"
 version = "0.1.0"
-description = "Lightweight AsyncSSH MCP Server for Windows local AI agents targeting Linux remote hosts"
+description = "Lightweight AsyncSSH MCP server for accessing remote Linux hosts"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -20,7 +20,7 @@ dependencies = [
 Repository = "https://github.com/Meill2486/ghosthand-mcp"
 
 [tool.setuptools]
-py-modules = ["server"]
+py-modules = ["server", "tool_guidance"]
 packages = ["ghosthand_sudo"]
 
 [project.optional-dependencies]

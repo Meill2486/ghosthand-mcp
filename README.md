@@ -1,9 +1,9 @@
 # ghosthand-mcp
 
-轻量级、基于 `stdio` 传输的 **AsyncSSH MCP Server**，专为 **Windows 本地 AI Agent 开发与运维 Linux 远端主机**设计。
+轻量级、基于 `stdio` 传输的 **AsyncSSH MCP Server**，供 AI Agent 开发与运维远端 Linux 主机。
 
 - **远端零 Agent 安装**：通过标准 `sshd` 的 `exec` 通道和 SFTP 子系统访问 Linux 主机。
-- **单连接多路复用**：本地仅建立一条加密长连接并维护常驻 SFTP 通道，所有命令通过独立非交互 `exec` 通道并发执行，绕过 Windows `Win32-OpenSSH` 不支持 `ControlMaster` 的痛点。
+- **单连接多路复用**：本地仅建立一条加密长连接并维护常驻 SFTP 通道，所有命令通过独立非交互 `exec` 通道并发执行。
 - **并发与断线恢复**：使用 `asyncio.Semaphore`（默认 4）限制并发 `exec` 通道数，使用 `asyncio.Lock` 保护建连与断线关闭，默认开启 30 秒 SSH keepalive；只读工具在传输断线时自动重连一次。
 - **安全基线**：严格主机公钥校验（`SSH_KNOWN_HOSTS`，默认 `~/.ssh/known_hosts`）、显式禁用 `agent_forwarding` 与 `x11_forwarding`、对工具的路径参数执行服务端 `realpath` 校验，写入时使用 `lstat` 拒绝覆盖符号链接。
 
@@ -12,7 +12,7 @@
 ## 架构概览
 
 ```text
-Windows Local AI Client (Codex / Claude / Cursor / Antigravity)
+Local AI Client (Codex / Claude / Cursor / Antigravity)
    │  stdio (JSON-RPC)
    ▼
 server.py (FastMCP + SSHProject)
@@ -29,7 +29,7 @@ Remote Linux sshd (exec as SSH_USER)
 
 远端非交互 SSH 环境需要支持 POSIX shell 命令和 util-linux 的 `setsid --wait`。超时清理使用 `ps -eo pgid=,stat=`、`awk` 和支持小数秒的 `sleep`。搜索需要 `rg` 或 Git，其中 `rg` 搜索子路径还需支持 NUL 分隔符的 `awk` 和 `xargs -0 -r`。
 
-前置要求：Windows 本地 Python 3.10+。在项目根目录用 PowerShell 执行：
+运行 MCP 服务的环境需要 Python 3.10+。以下是在项目根目录安装的 Windows PowerShell 示例。
 
 ```powershell
 py -m venv .venv
@@ -81,7 +81,7 @@ $hostKey | Out-File -FilePath "$HOME/.ssh/known_hosts" -Append -Encoding ascii
 1. **延迟校验**：MCP 服务启动时不立即校验 SSH 配置，普通本地项目目录下也能正常完成 `initialize` 与 `list_tools`；仅在首次实际调用任意 `ssh_*` 工具时才读取并校验配置，成功后缓存在当前服务进程中。
 2. **配置优先级**：**非空进程环境变量 > `.ghosthand.env` > `.env`**（`.ghosthand.env` 中显式赋值为空的键会覆盖 `.env` 中的同名键；文件值按字面量读取，不做变量插值）。
 
-推荐在目标项目根目录创建 `.ghosthand.env`（避免与项目自身的 `.env` 冲突），也可直接复用 `.env`：
+推荐在目标项目根目录创建 `.ghosthand.env`（避免与项目自身的 `.env` 冲突），也可直接复用 `.env`。下例中的 `SSH_KNOWN_HOSTS` 使用 Windows 路径，请按 MCP 服务进程的运行环境填写。
 
 ```dotenv
 SSH_HOST=dev.example.com
@@ -140,7 +140,7 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 
 ### 在 Windows 桌面确认一次 root 命令
 
-在 MCP 客户端启动服务的环境中加入 `SSH_MCP_ENABLE_SUDO=1` 并重启。需要同一 Python 环境中的 tkinter 和可交互的 Windows 桌面。Agent 调用 `ssh_sudo_exec` 时提交完整参数数组，首项为绝对可执行路径。例如：
+在 MCP 客户端启动服务的环境中加入 `SSH_MCP_ENABLE_SUDO=1` 并重启。启用此工具时，MCP 服务进程须运行在有交互桌面的 Windows 上，其 Python 环境须包含 tkinter。Agent 调用 `ssh_sudo_exec` 时提交完整参数数组，首项为绝对可执行路径。例如：
 
 ```json
 {"argv":["/usr/bin/id","-u"],"cwd":".","timeout":30}
@@ -200,7 +200,7 @@ gh_demo ALL=(root) NOPASSWD: NOSETENV: /usr/local/sbin/ghosthand-install-ripgrep
 
 ## 客户端即用配置
 
-将示例中的项目路径、SSH 主机、用户和 `REMOTE_PROJECT_ROOT` 替换为实际值：
+以下配置使用 Windows 路径示例。请按 MCP 服务进程的运行环境填写 `command`、`args` 和 `SSH_KNOWN_HOSTS`，并将 SSH 主机、用户和 `REMOTE_PROJECT_ROOT` 替换为实际值。
 
 ### 1. 标准 MCP 客户端（`mcpServers` JSON）
 

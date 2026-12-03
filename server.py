@@ -1,4 +1,4 @@
-"""Lightweight AsyncSSH MCP Server for Windows local agents targeting Linux hosts."""
+"""Lightweight AsyncSSH MCP server for accessing remote Linux hosts."""
 
 from __future__ import annotations
 
@@ -34,6 +34,7 @@ from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
 from ghosthand_sudo import prompt
+from tool_guidance import TOOL_DESCRIPTIONS
 
 logger = logging.getLogger("ghosthand-mcp")
 
@@ -672,7 +673,6 @@ class SSHProject:
     async def ssh_sudo_exec(
         self, argv: list[str], cwd: str = ".", timeout: int = 30
     ) -> dict[str, Any]:
-        """Approve one root command on the local desktop. Supply absolute executable argv only."""
         async with self._request("cwd", cwd) as details:
             details["process_state"] = "not_started"
             if not self.sudo_enabled:
@@ -1168,7 +1168,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
     if target.sudo_enabled:
         functions.append(target.ssh_sudo_exec)
     for fn in functions:
-        tool = Tool.from_function(fn)
+        tool = Tool.from_function(fn, description=TOOL_DESCRIPTIONS.get(fn.__name__))
         model = tool.fn_metadata.arg_model
         model.model_config["extra"] = "forbid"
         model.model_rebuild(force=True)
