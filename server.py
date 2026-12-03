@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
+import io
 import json
 import logging
 import os
@@ -20,11 +22,13 @@ from time import monotonic
 from typing import Any, TypeVar
 from uuid import uuid4
 
+import anyio
 import asyncssh
 from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 from dotenv import dotenv_values
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.fastmcp.tools import Tool
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
 
@@ -32,15 +36,16 @@ logger = logging.getLogger("ghosthand-mcp")
 
 T = TypeVar("T")
 OUTPUT_LIMIT = 20_000
+_SFTP_READ_SIZE = 64 * 1024
 _RECONNECT_ERRORS = (
     asyncssh.ConnectionLost,
     asyncssh.DisconnectError,
-    asyncssh.ChannelOpenError,
     asyncssh.SFTPConnectionLost,
     asyncssh.SFTPNoConnection,
     ConnectionError,
 )
 _MISSING_PATH = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
+_SEARCH_BACKEND_UNAVAILABLE = 69  # EX_UNAVAILABLE
 _CANCEL_GROUP = """
 group=$1
 active() {
@@ -80,6 +85,40 @@ class GhosthandError(ValueError):
             "message": str(self),
             "details": self.details,
         }
+
+
+async def _read_file_range(
+    file: asyncssh.SFTPClientFile, start_line: int, end_line: int, limit: int
+) -> dict[str, Any]:
+    digest = sha256()
+    # Carry incomplete UTF-8 and CRLF across reads, preserving the original line endings.
+    decoder = io.IncrementalNewlineDecoder(
+        codecs.getincrementaldecoder("utf-8")("replace"), translate=False
+    )
+    content = io.StringIO()
+    truncated = False
+    complete_lines = 0
+    partial_line = False
+    while True:
+        chunk = await file.read(_SFTP_READ_SIZE)
+        digest.update(chunk)
+        text = decoder.decode(chunk, final=not chunk)
+        for fragment in io.StringIO(text, newline=""):
+            if start_line <= complete_lines + 1 <= end_line and not truncated:
+                remaining = limit - content.tell()
+                content.write(fragment[:remaining])
+                truncated = len(fragment) > remaining
+            partial_line = not fragment.endswith(("\r", "\n"))
+            if not partial_line:
+                complete_lines += 1
+        if not chunk:
+            break
+    return {
+        "content": content.getvalue(),
+        "content_truncated": truncated,
+        "total_lines": complete_lines + int(partial_line),
+        "sha256": digest.hexdigest(),
+    }
 
 
 class OutputBuffer:
@@ -302,7 +341,7 @@ class SSHProject:
             raise GhosthandError(
                 "TIMEOUT", "SSH operation timed out", **details
             ) from exc
-        except _RECONNECT_ERRORS as exc:
+        except _RECONNECT_ERRORS + (asyncssh.ChannelOpenError,) as exc:
             raise GhosthandError(
                 "CONNECTION_FAILED", "SSH connection or channel failed", **details
             ) from exc
@@ -528,15 +567,19 @@ class SSHProject:
             try:
                 exit_code = await asyncio.wait_for(run(), timeout)
                 state = "exited" if exit_code is not None else "unknown"
-            except asyncio.TimeoutError:
-                exit_code = None
-                timed_out = True
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                 state = "unknown"
                 if group is not None:
-                    try:
-                        state = await asyncio.wait_for(cancel_group(), 3)
-                    except (asyncssh.Error, asyncio.TimeoutError, OSError):
-                        pass
+                    with (
+                        anyio.move_on_after(3, shield=True),
+                        suppress(asyncssh.Error, asyncio.TimeoutError, OSError),
+                    ):
+                        state = await cancel_group()
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                exit_code = None
+                timed_out = True
             finally:
                 if process is not None:
                     process.close()
@@ -639,26 +682,24 @@ class SSHProject:
                 )
                 literal_target = shlex.quote(":(literal)" + str(rel))
                 git = (
-                    "git grep --no-index --exclude-standard --no-color "
+                    "git grep --no-index --exclude-standard --no-color --no-column "
                     f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
                 )
-                grep_hidden = (
-                    "" if include_hidden else " --exclude='.*' --exclude-dir='.*'"
-                )
-                grep_target = shlex.quote(
-                    "." if rel == PurePosixPath(".") else f"./{rel}"
-                )
-                grep = f"grep -rnHIF -Z{grep_hidden} -- {needle} {grep_target}"
                 command = (
                     f"if command -v rg >/dev/null 2>&1; then {rg_command}; "
                     f"elif command -v git >/dev/null 2>&1; then {git}; "
-                    f"else {grep}; fi"
+                    f"else exit {_SEARCH_BACKEND_UNAVAILABLE}; fi"
                 )
                 return await self._run(
                     connection, command, root, timeout=30, search=True
                 )
 
             result = await self._run_idempotent(_op)
+            if result["exit_code"] == _SEARCH_BACKEND_UNAVAILABLE:
+                raise GhosthandError(
+                    "SEARCH_BACKEND_MISSING",
+                    "Remote search requires ripgrep (rg) or Git",
+                )
             output = result.pop("stdout")
             truncated = result.pop("stdout_truncated")
             matches = []
@@ -689,7 +730,7 @@ class SSHProject:
     async def ssh_read_file(
         self, rel_path: str, start_line: int = 1, end_line: int = 200
     ) -> dict[str, Any]:
-        """Read a 1-based inclusive line range and return full-file sha256 and total line count."""
+        """Read a 1-based inclusive range with capped content and full-file SHA-256 and line count."""
         async with self._request("path", rel_path) as details:
             path = self._relative(rel_path)
             if start_line < 1 or end_line < start_line:
@@ -701,7 +742,7 @@ class SSHProject:
                 _connection: asyncssh.SSHClientConnection,
                 sftp: asyncssh.SFTPClient,
                 root: PurePosixPath,
-            ) -> bytes:
+            ) -> dict[str, Any]:
                 details["path"] = str(root / path)
                 resolved = str(await self._resolve(sftp, root, path))
                 details["path"] = resolved
@@ -710,19 +751,11 @@ class SSHProject:
                         "PATH_NOT_FOUND", "rel_path must be a regular file"
                     )
                 async with sftp.open(resolved, "rb") as file:
-                    data = await file.read()
-                return data.encode("utf-8") if isinstance(data, str) else bytes(data)
+                    return await _read_file_range(
+                        file, start_line, end_line, self.settings.output_limit
+                    )
 
-            raw_bytes = await self._run_idempotent(_op)
-            lines = raw_bytes.splitlines(keepends=True)
-            return {
-                "content": b"".join(lines[start_line - 1 : end_line]).decode(
-                    "utf-8", errors="replace"
-                ),
-                "total_lines": len(lines),
-                "sha256": sha256(raw_bytes).hexdigest(),
-                **details,
-            }
+            return {**await self._run_idempotent(_op), **details}
 
     async def _ensure_parent_dir(
         self,
@@ -732,7 +765,12 @@ class SSHProject:
     ) -> PurePosixPath:
         """Resolve an existing parent directory within root, or create missing segments safely."""
         try:
-            return await self._resolve(sftp, root, rel_parent)
+            parent = await self._resolve(sftp, root, rel_parent)
+            if (await sftp.stat(str(parent))).type != FILEXFER_TYPE_DIRECTORY:
+                raise GhosthandError(
+                    "PATH_NOT_FOUND", "Parent path component is not a directory"
+                )
+            return parent
         except _MISSING_PATH:
             current = root
             for part in rel_parent.parts:
@@ -801,11 +839,11 @@ class SSHProject:
                 if expected_sha256 is not None:
                     current_sha256 = None
                     if existing is not None:
+                        digest = sha256()
                         async with sftp.open(destination, "rb") as file:
-                            raw = await file.read()
-                        current_sha256 = sha256(
-                            raw.encode("utf-8") if isinstance(raw, str) else raw
-                        ).hexdigest()
+                            while chunk := await file.read(_SFTP_READ_SIZE):
+                                digest.update(chunk)
+                        current_sha256 = digest.hexdigest()
                     if current_sha256 != expected_sha256.lower():
                         raise GhosthandError(
                             "SHA256_CONFLICT",
@@ -833,23 +871,26 @@ class SSHProject:
                             except asyncssh.SFTPOpUnsupported:
                                 await sftp.rename(temporary, destination)
                                 atomic_method = "rename"
-                            except asyncssh.SFTPFileAlreadyExists as exc:
-                                raise GhosthandError(
-                                    "TARGET_EXISTS", "Destination already exists"
-                                ) from exc
-                            except asyncssh.SFTPFailure as exc:
-                                with suppress(*_MISSING_PATH):
-                                    await sftp.lstat(destination)
-                                    raise GhosthandError(
-                                        "TARGET_EXISTS", "Destination already exists"
-                                    ) from exc
-                                raise
                         elif existing is None:
                             await sftp.rename(temporary, destination)
                             atomic_method = "rename"
                         else:
                             await sftp.posix_rename(temporary, destination)
                             atomic_method = "posix_rename"
+                    except asyncssh.SFTPFileAlreadyExists as exc:
+                        if existing is not None:
+                            raise
+                        raise GhosthandError(
+                            "TARGET_EXISTS", "Destination already exists"
+                        ) from exc
+                    except asyncssh.SFTPFailure as exc:
+                        if existing is None:
+                            with suppress(*_MISSING_PATH):
+                                await sftp.lstat(destination)
+                                raise GhosthandError(
+                                    "TARGET_EXISTS", "Destination already exists"
+                                ) from exc
+                        raise
                     except asyncssh.SFTPOpUnsupported as exc:
                         raise GhosthandError(
                             "ATOMIC_UNSUPPORTED",
@@ -885,7 +926,8 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
     if name == "ssh_read_file":
         return (
             f"target={payload['target']} path={payload['path']} "
-            f"total_lines={payload['total_lines']} sha256={payload['sha256']}"
+            f"total_lines={payload['total_lines']} sha256={payload['sha256']} "
+            f"content_truncated={payload['content_truncated']}"
         )
     if name == "ssh_write_file":
         return (
@@ -964,15 +1006,20 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         finally:
             await target._close()
 
-    server = GhosthandMCP(target, lifespan=lifespan)
-    for tool in (
+    tools = []
+    for fn in (
         target.ssh_exec,
         target.ssh_search,
         target.ssh_read_file,
         target.ssh_write_file,
     ):
-        server.add_tool(tool)
-    return server
+        tool = Tool.from_function(fn)
+        model = tool.fn_metadata.arg_model
+        model.model_config["extra"] = "forbid"
+        model.model_rebuild(force=True)
+        tool.parameters = model.model_json_schema(by_alias=True)
+        tools.append(tool)
+    return GhosthandMCP(target, tools=tools, lifespan=lifespan)
 
 
 if __name__ == "__main__":
@@ -980,5 +1027,9 @@ if __name__ == "__main__":
         level=(os.environ.get("SSH_MCP_LOG_LEVEL") or "INFO").upper(),
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         stream=sys.stderr,
+    )
+    level = logging.getLogger().getEffectiveLevel()
+    asyncssh.set_log_level(
+        level if level == logging.DEBUG else max(level, logging.WARNING)
     )
     create_server().run(transport="stdio")

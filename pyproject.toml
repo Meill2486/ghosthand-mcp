@@ -5,6 +5,7 @@ description = "Lightweight AsyncSSH MCP Server for Windows local AI agents targe
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    "anyio>=4.5",
     "asyncssh>=2.24,<3",
     "mcp>=1.30,<2",
 ]
