@@ -1,0 +1,42 @@
+# 本机规则与编辑器配置
+/AGENTS.local.md
+/.vscode/
+/.idea/
+
+# Python 环境、缓存与构建产物
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+/build/
+/dist/
+*.egg-info/
+
+# 本机环境变量与 MCP 客户端配置
+.env
+.env.*
+!.env.example
+!.env.*.example
+/.mcp.json
+/.codex/config.toml
+.docs
+
+# SSH 凭据、本机主机记录与运行日志
+.ssh/
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+id_ecdsa_sk
+id_ed25519_sk
+*.key
+*.pem
+*.ppk
+known_hosts
+known_hosts.old
+*.log
