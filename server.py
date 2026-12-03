@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import shlex
+import subprocess
 import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -31,6 +32,8 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.tools import Tool
 from mcp.types import CallToolResult, TextContent
 from pydantic import ValidationError
+
+from ghosthand_sudo import prompt
 
 logger = logging.getLogger("ghosthand-mcp")
 
@@ -149,6 +152,61 @@ class OutputBuffer:
         head_size = kept * 2 // 5
         tail_size = kept - head_size
         return self.head[:head_size] + marker + self.tail[-tail_size:]
+
+
+async def _collect(process, stdout: OutputBuffer, stderr: OutputBuffer) -> int | None:
+    async def drain(reader, output):
+        while chunk := await reader.read(8192):
+            output.append(chunk)
+
+    readers = [
+        asyncio.create_task(drain(process.stdout, stdout)),
+        asyncio.create_task(drain(process.stderr, stderr)),
+    ]
+    try:
+        await asyncio.gather(*readers)
+        await process.wait_closed()
+        return process.returncode
+    finally:
+        for reader in readers:
+            reader.cancel()
+        await asyncio.gather(*readers, return_exceptions=True)
+
+
+async def _approve_sudo(review: dict) -> bytes:
+    if os.name != "nt":
+        raise GhosthandError("APPROVAL_UNAVAILABLE", "An interactive Windows desktop is required")
+    script = Path(prompt.__file__).resolve()
+    try:
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-I", str(script), cwd=script.parent,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except OSError:
+        raise GhosthandError("APPROVAL_UNAVAILABLE", "Could not open the local password dialog") from None
+    try:
+        data, _ = await asyncio.wait_for(
+            child.communicate(json.dumps(review, ensure_ascii=True, indent=2).encode("ascii")),
+            timeout=prompt.TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError:
+        raise GhosthandError("APPROVAL_TIMEOUT", "The 120-second approval period expired") from None
+    finally:
+        if child.returncode is None:
+            with suppress(ProcessLookupError):
+                child.kill()
+            with anyio.CancelScope(shield=True):
+                await child.wait()
+    if child.returncode == 1:
+        raise GhosthandError("APPROVAL_CANCELLED", "User cancelled sudo approval")
+    if child.returncode == 3:
+        raise GhosthandError("APPROVAL_TIMEOUT", "The 120-second approval period expired")
+    if child.returncode != 0 or not prompt.valid_password(data):
+        raise GhosthandError("APPROVAL_UNAVAILABLE", "Local password dialog unavailable or invalid")
+    return data
 
 
 @dataclass(frozen=True)
@@ -282,6 +340,8 @@ class SSHProject:
             self.settings = settings
         self._connection_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
+        self.sudo_enabled = os.environ.get("SSH_MCP_ENABLE_SUDO") == "1"
+        self._sudo_slot = asyncio.Lock()
         self._connection: asyncssh.SSHClientConnection | None = None
         self._sftp: asyncssh.SFTPClient | None = None
         self._root: PurePosixPath | None = None
@@ -501,10 +561,6 @@ class SSHProject:
         stdout = OutputBuffer(limit)
         stderr = OutputBuffer(limit)
 
-        async def drain(reader: asyncssh.SSHReader, output: OutputBuffer) -> None:
-            while chunk := await reader.read(8192):
-                output.append(chunk)
-
         process = None
         group = None
 
@@ -532,18 +588,7 @@ class SSHProject:
             group = int(header)
             process.stdin.write("start\n")
             process.stdin.write_eof()
-            readers = [
-                asyncio.create_task(drain(process.stdout, stdout)),
-                asyncio.create_task(drain(process.stderr, stderr)),
-            ]
-            try:
-                await asyncio.gather(*readers)
-                await process.wait_closed()
-                return process.returncode
-            finally:
-                for reader in readers:
-                    reader.cancel()
-                await asyncio.gather(*readers, return_exceptions=True)
+            return await _collect(process, stdout, stderr)
 
         async def cancel_group() -> str:
             control = await connection.create_process(
@@ -623,6 +668,113 @@ class SSHProject:
                     raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
                 result = await self._run(connection, command, directory, timeout)
             return self._with_exec_details(result, details)
+
+    async def ssh_sudo_exec(
+        self, argv: list[str], cwd: str = ".", timeout: int = 30
+    ) -> dict[str, Any]:
+        """Approve one root command on the local desktop. Supply absolute executable argv only."""
+        async with self._request("cwd", cwd) as details:
+            details["process_state"] = "not_started"
+            if not self.sudo_enabled:
+                raise GhosthandError("SUDO_DISABLED", "Desktop sudo approval is disabled")
+            path = self._relative(cwd)
+            if (
+                timeout < 1 or not argv or not argv[0].startswith("/")
+                or any("\0" in arg for arg in argv)
+            ):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT", "Provide absolute executable argv and a positive timeout"
+                )
+            if self._sudo_slot.locked():
+                raise GhosthandError("SUDO_BUSY", "Another sudo request is pending")
+            async with self._sudo_slot, self._session() as (connection, sftp, root):
+                directory = str(await self._resolve(sftp, root, path))
+                details["cwd"] = directory
+                if not await sftp.isdir(directory):
+                    raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
+                password = await _approve_sudo({
+                    "host": self.settings.host, "port": self.settings.port,
+                    "user": self.settings.user, "run_as": "root", "cwd": directory,
+                    "argv": argv, "timeout_seconds": timeout,
+                })
+                auth = "GH-AUTH-" + uuid4().hex
+                ready = "GH-READY-" + uuid4().hex
+                release = uuid4().hex
+                # The reviewed program cannot produce any output until the client disarms
+                # password delivery and releases this fixed gate. Its fd 0 is always /dev/null.
+                gate = (
+                    'cd -P "$1" && [ "$PWD" = "$1" ] || exit 125; '
+                    'printf %s "$2" >&2; IFS= read -r ack && [ "$ack" = "$3" ] || exit 125; '
+                    'shift 3; exec "$@" </dev/null'
+                )
+                launch = shlex.join([
+                    "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/sbin:/bin",
+                    "/usr/bin/sudo", "-k", "-S", "-p", auth, "-u", "root", "--",
+                    "/bin/dash", "-c", gate, "ghosthand", directory, ready, release, *argv,
+                ])
+                stdout = OutputBuffer(self.settings.output_limit)
+                stderr = OutputBuffer(self.settings.output_limit)
+                process = None
+
+                async def run():
+                    nonlocal process, password
+                    process = await connection.create_process(
+                        "exec " + launch, request_pty=False, encoding="utf-8", errors="replace"
+                    )
+                    expected = (auth, ready)
+                    prefix = ""
+                    while True:
+                        char = await process.stderr.read(1)
+                        prefix += char
+                        if not char or not any(marker.startswith(prefix) for marker in expected):
+                            stderr.append(prefix)
+                            break
+                        if prefix == ready:
+                            details["process_state"] = "unknown"
+                            process.stdin.write(release + "\n")
+                            break
+                        if prefix == auth:
+                            process.stdin.write(password.decode("utf-8") + "\n")
+                            password = b""
+                            expected = (ready,)
+                            prefix = ""
+                    password = b""
+                    process.stdin.write_eof()
+                    return await _collect(process, stdout, stderr)
+
+                started = monotonic()
+                timed_out = False
+                try:
+                    code = await asyncio.wait_for(run(), timeout)
+                except asyncio.TimeoutError:
+                    timed_out, code = True, None
+                except _RECONNECT_ERRORS:
+                    details.update(
+                        exit_code=None, stdout=stdout.display(), stderr=stderr.display(),
+                        stdout_truncated=stdout.total > stdout.limit,
+                        stderr_truncated=stderr.total > stderr.limit,
+                    )
+                    raise
+                finally:
+                    password = b""
+                    if process is not None:
+                        process.close()
+                if code is not None and details["process_state"] == "unknown":
+                    details["process_state"] = "exited"
+                result = {
+                    "exit_code": code,
+                    "stdout": stdout.display(),
+                    "stderr": stderr.display(),
+                    "stdout_truncated": stdout.total > stdout.limit,
+                    "stderr_truncated": stderr.total > stderr.limit,
+                    "duration_ms": round((monotonic() - started) * 1000),
+                    "timed_out": timed_out,
+                }
+                if code is None and not timed_out:
+                    result["error_code"] = "CONNECTION_FAILED"
+                elif details["process_state"] == "not_started":
+                    result["error_code"] = "SUDO_NOT_STARTED"
+                return self._with_exec_details(result, details)
 
     async def ssh_search(
         self,
@@ -911,7 +1063,7 @@ class SSHProject:
 
 
 def _summarize_result(name: str, payload: dict[str, Any]) -> str:
-    if name == "ssh_exec":
+    if name in ("ssh_exec", "ssh_sudo_exec"):
         return (
             f"target={payload['target']} cwd={payload['cwd']} "
             f"exit_code={payload['exit_code']} process_state={payload['process_state']} "
@@ -951,10 +1103,10 @@ class GhosthandMCP(FastMCP):
             if isinstance(cause, GhosthandError):
                 payload = cause.payload()
             elif isinstance(cause, ValidationError):
-                path_param = {"ssh_exec": "cwd", "ssh_search": "sub_path"}.get(
+                path_param = {"ssh_exec": "cwd", "ssh_sudo_exec": "cwd", "ssh_search": "sub_path"}.get(
                     name, "rel_path"
                 )
-                location = "cwd" if name == "ssh_exec" else "path"
+                location = "cwd" if path_param == "cwd" else "path"
                 path = arguments.get(
                     path_param, "." if path_param != "rel_path" else None
                 )
@@ -992,7 +1144,7 @@ class GhosthandMCP(FastMCP):
         return CallToolResult(
             content=[TextContent(type="text", text=summary)],
             structuredContent=payload,
-            isError=False,
+            isError=name == "ssh_sudo_exec" and "error_code" in payload,
         )
 
 
@@ -1007,12 +1159,15 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
             await target._close()
 
     tools = []
-    for fn in (
+    functions = [
         target.ssh_exec,
         target.ssh_search,
         target.ssh_read_file,
         target.ssh_write_file,
-    ):
+    ]
+    if target.sudo_enabled:
+        functions.append(target.ssh_sudo_exec)
+    for fn in functions:
         tool = Tool.from_function(fn)
         model = tool.fn_metadata.arg_model
         model.model_config["extra"] = "forbid"
