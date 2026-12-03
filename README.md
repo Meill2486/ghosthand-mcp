@@ -53,6 +53,8 @@ py -m venv .venv
 | `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH keepalive 心跳间隔（秒） |
 | `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发 `exec` 通道数 |
 | `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流（stdout / stderr）最大输出字符数 |
+| `SSH_TARGET_NAME` | 否 | `user@host:port` | 回显在响应与错误详情中的目标别名 |
+| `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `false` | 设为 `true`/`1` 时在 `content` 文本中也保留完整 JSON（默认 `content` 仅给简短摘要，`structuredContent` 保留完整结果） |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 服务启动时从进程环境读取的日志级别（输出至 `stderr`，不污染 `stdio`） |
 
 > 提示：首次连接前，请先确认远端主机公钥已写入 `known_hosts`（例如 `ssh-keyscan -H <host> >> ~/.ssh/known_hosts`）。
@@ -80,16 +82,36 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 ## 暴露的 4 个 MCP 工具
 
 1. **`ssh_exec(command, cwd=".", timeout=30)`**
-   - 在 `REMOTE_PROJECT_ROOT` 下的相对路径 `cwd` 中执行非交互命令。
-   - 分别捕获 `stdout` / `stderr` 并流式限制最大字符数（默认 20,000），返回 `exit_code`、`stdout`、`stderr`、`stdout_truncated`、`stderr_truncated`、`duration_ms`、`timed_out`。
-2. **`ssh_search(pattern, sub_path=".", max_results=50)`**
-   - 本地使用 `shlex.quote` 严格转义字面量搜索词与路径。
-   - 远端优先调用 `rg -n -H -F`，若无 `rg` 则自动回退到 `git grep --no-color -n -F`，再回退到 `grep -rnHIF`。
+   - 在 `REMOTE_PROJECT_ROOT` 下的相对路径 `cwd` 中以独立进程组（`setsid`）执行非交互命令。超时后经同一 SSH 长连接向整组发送 `TERM`，必要时发送 `KILL`，并检查组内是否仍有活动进程。
+   - 返回 `exit_code`、`stdout`、`stderr`、`stdout_truncated`、`stderr_truncated`、`duration_ms`、`timed_out` 和 `process_state`（`exited` / `terminated` / `still_running` / `unknown`）。超时响应附带 `error_code: "TIMEOUT"` 及已捕获的 `stdout`/`stderr`。
+   - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数。
+2. **`ssh_search(pattern, sub_path=".", max_results=50, include_hidden=False)`**
+   - 按字面量搜索。优先使用 `rg`，缺少时回退 `git grep`，再回退 `grep`。默认跳过隐藏文件和目录，并遵循 `.gitignore` 规则；`include_hidden=True` 允许搜索隐藏文件与目录（仍遵循忽略规则）。
+   - `matches` 为结构化对象列表 `[{"path", "line", "text"}]`，其中 `path` 为相对于 `REMOTE_PROJECT_ROOT` 的 POSIX 路径（文件名含冒号也能准确解析），可直接传给 `ssh_read_file`。
 3. **`ssh_read_file(rel_path, start_line=1, end_line=200)`**
    - 校验路径不越界后，通过常驻 SFTP 通道读取 1-based 闭区间行范围，并返回完整文件原始字节的 `sha256` 与 `total_lines`。
-4. **`ssh_write_file(rel_path, content, expected_sha256=None)`**
+4. **`ssh_write_file(rel_path, content, expected_sha256=None, create_only=False)`**
    - 写入前可选比对 `expected_sha256` 防止并发覆盖（服务内串行化写入校验）。
-   - 自动按需创建项目内缺失的父目录，先写入同目录 `0o600` 临时文件并尽量保留原文件权限，再调用 `sftp.posix_rename()` 原子替换（服务端不支持 `posix-rename@openssh.com` 时通过临时备份安全回退）。
+   - `create_only=True` 仅在目标不存在时创建（与 `expected_sha256` 互斥），优先通过 SFTP 硬链接原子发布（不支持时回退 `rename`），并发创建同一路径仅一个请求成功。
+   - 自动按需创建项目内缺失的父目录，先写入同目录 `0o600` 临时文件并尽量保留原文件权限，再原子替换目标文件。
+
+四个工具均回显 `request_id`、`target` 以及解析后的 `cwd` / `path`；默认在 `structuredContent` 返回完整结构化结果、在 `content` 返回简短摘要（设 `SSH_MCP_COMPAT_FULL_CONTENT=1` 可在 `content` 保留完整 JSON）。
+
+错误返回结构化字段 `error_code`、`message` 和 `details`：
+
+| 错误码 | 含义 |
+| --- | --- |
+| `INVALID_ARGUMENT` | 参数格式、取值或组合无效 |
+| `PATH_OUTSIDE_ROOT` | 路径超出项目根目录 |
+| `PATH_NOT_FOUND` | 所需文件或目录不存在 |
+| `CONFIG_MISSING` / `CONFIG_INVALID` | SSH 配置缺失或无效 |
+| `CONNECTION_FAILED` / `AUTH_FAILED` / `HOST_KEY_FAILED` | SSH 连接、认证或主机密钥校验失败 |
+| `SHA256_CONFLICT` | 文件已变化或不存在，`details.current_sha256` 为当前哈希（不存在时为 `null`） |
+| `TARGET_EXISTS` | `create_only=True` 时目标已存在 |
+| `TIMEOUT` | SSH 操作超时 |
+| `ATOMIC_UNSUPPORTED` | 服务端不支持所需的原子写入操作 |
+| `EXEC_START_FAILED` | 无法启动隔离的远端进程组 |
+| `PERMISSION_DENIED` / `IO_ERROR` | 远端文件访问被拒绝或发生 I/O 错误 |
 
 ---
 

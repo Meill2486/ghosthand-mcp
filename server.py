@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import shlex
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import cached_property
@@ -22,6 +24,9 @@ import asyncssh
 from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
 from dotenv import dotenv_values
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import CallToolResult, TextContent
+from pydantic import ValidationError
 
 logger = logging.getLogger("ghosthand-mcp")
 
@@ -35,6 +40,76 @@ _RECONNECT_ERRORS = (
     asyncssh.SFTPNoConnection,
     ConnectionError,
 )
+_MISSING_PATH = (asyncssh.SFTPNoSuchFile, asyncssh.SFTPNoSuchPath)
+_CANCEL_GROUP = """
+group=$1
+active() {
+    listing=$(ps -eo pgid=,stat=) || return 2
+    printf '%s\\n' "$listing" | awk -v group="$group" \
+        '$1 == group && $2 !~ /^Z/ { live = 1 } END { exit !live }'
+}
+wait_group() {
+    for delay in 1 2 3 4 5; do
+        active
+        case $? in 0) ;; 1) exit 0;; *) exit 2;; esac
+        sleep 0.1
+    done
+}
+active
+case $? in 0) ;; 1) exit 0;; *) exit 2;; esac
+kill -TERM "-$group" 2>/dev/null
+wait_group
+kill -KILL "-$group" 2>/dev/null
+wait_group
+active
+case $? in 1) exit 0;; 0) exit 1;; *) exit 2;; esac
+"""
+
+
+class GhosthandError(ValueError):
+    """Structured machine-readable error preserving ValueError compatibility."""
+
+    def __init__(self, error_code: str, message: str, **details: Any):
+        super().__init__(message)
+        self.error_code = error_code
+        self.details = details
+
+    def payload(self) -> dict[str, Any]:
+        return {
+            "error_code": self.error_code,
+            "message": str(self),
+            "details": self.details,
+        }
+
+
+class OutputBuffer:
+    """Bounded stream collector keeping head (40%) and tail (60%) when truncated."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.total = 0
+        self.head = ""
+        self.tail = ""
+
+    def append(self, chunk: str) -> None:
+        self.total += len(chunk)
+        remaining = self.limit - len(self.head)
+        self.head += chunk[:remaining]
+        self.tail = (self.tail + chunk)[-self.limit :]
+
+    def display(self) -> str:
+        if self.total <= self.limit:
+            return self.head
+        omitted = self.total - self.limit
+        while True:
+            marker = f"\n[... {omitted} characters omitted ...]\n"
+            kept = self.limit - len(marker)
+            if omitted == self.total - kept:
+                break
+            omitted = self.total - kept
+        head_size = kept * 2 // 5
+        tail_size = kept - head_size
+        return self.head[:head_size] + marker + self.tail[-tail_size:]
 
 
 @dataclass(frozen=True)
@@ -52,6 +127,12 @@ class Settings:
     keepalive_interval: int = 30
     max_concurrent_exec: int = 4
     output_limit: int = OUTPUT_LIMIT
+    target_name: str | None = None
+    compat_full_content: bool = False
+
+    @property
+    def target(self) -> str:
+        return self.target_name or f"{self.user}@{self.host}:{self.port}"
 
     @classmethod
     def from_env(cls, cwd: Path | None = None) -> Settings:
@@ -60,9 +141,15 @@ class Settings:
         for filename in (".ghosthand.env", ".env"):
             env_path = base_dir / filename
             if env_path.is_file():
-                for name, value in dotenv_values(
-                    env_path, encoding="utf-8", interpolate=False
-                ).items():
+                try:
+                    values = dotenv_values(
+                        env_path, encoding="utf-8", interpolate=False
+                    )
+                except (OSError, UnicodeError) as exc:
+                    raise GhosthandError(
+                        "CONFIG_INVALID", f"Cannot read {filename} as UTF-8"
+                    ) from exc
+                for name, value in values.items():
                     if value is not None:
                         project_values.setdefault(name, value)
 
@@ -83,34 +170,53 @@ class Settings:
             if not value
         ]
         if missing:
-            raise ValueError(
+            raise GhosthandError(
+                "CONFIG_MISSING",
                 f"Missing required SSH configuration: {', '.join(missing)}. "
                 "Set them via environment variables or .ghosthand.env / .env "
-                "in the current project directory"
+                "in the current project directory",
             )
         if not root.startswith("/") or "\0" in root:
-            raise ValueError(
-                "REMOTE_PROJECT_ROOT must be an absolute POSIX path (e.g. /srv/project)"
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "REMOTE_PROJECT_ROOT must be an absolute POSIX path (e.g. /srv/project)",
             )
 
-        port = int(get("SSH_PORT") or "22")
+        def get_int(name: str, default: int) -> int:
+            try:
+                return int(get(name) or default)
+            except ValueError:
+                raise GhosthandError(
+                    "CONFIG_INVALID", f"{name} must be an integer"
+                ) from None
+
+        port = get_int("SSH_PORT", 22)
         if not 1 <= port <= 65535:
-            raise ValueError("SSH_PORT must be between 1 and 65535")
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_PORT must be between 1 and 65535"
+            )
 
-        keepalive_interval = int(get("SSH_KEEPALIVE_INTERVAL") or "30")
+        keepalive_interval = get_int("SSH_KEEPALIVE_INTERVAL", 30)
         if keepalive_interval < 0:
-            raise ValueError("SSH_KEEPALIVE_INTERVAL must be >= 0")
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_KEEPALIVE_INTERVAL must be >= 0"
+            )
 
-        max_concurrent_exec = int(get("SSH_MAX_CONCURRENT_EXEC") or "4")
+        max_concurrent_exec = get_int("SSH_MAX_CONCURRENT_EXEC", 4)
         if max_concurrent_exec < 1:
-            raise ValueError("SSH_MAX_CONCURRENT_EXEC must be >= 1")
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_MAX_CONCURRENT_EXEC must be >= 1"
+            )
 
-        output_limit = int(get("SSH_MAX_OUTPUT_CHARS") or str(OUTPUT_LIMIT))
+        output_limit = get_int("SSH_MAX_OUTPUT_CHARS", OUTPUT_LIMIT)
         if output_limit < 100:
-            raise ValueError("SSH_MAX_OUTPUT_CHARS must be >= 100")
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_MAX_OUTPUT_CHARS must be >= 100"
+            )
 
         known_hosts = get("SSH_KNOWN_HOSTS").strip() or "~/.ssh/known_hosts"
         key = get("SSH_KEY_PATH").strip()
+        compat_raw = get("SSH_MCP_COMPAT_FULL_CONTENT").strip().lower()
 
         return cls(
             host=host,
@@ -124,6 +230,8 @@ class Settings:
             keepalive_interval=keepalive_interval,
             max_concurrent_exec=max_concurrent_exec,
             output_limit=output_limit,
+            target_name=get("SSH_TARGET_NAME").strip() or None,
+            compat_full_content=compat_raw in ("1", "true", "yes", "on"),
         )
 
 
@@ -147,6 +255,62 @@ class SSHProject:
     def _exec_slots(self) -> asyncio.Semaphore:
         return asyncio.Semaphore(self.settings.max_concurrent_exec)
 
+    def _request_details(
+        self, location: str, path: Any, *, load: bool = False
+    ) -> dict[str, Any]:
+        cfg = self.__dict__.get("settings")
+        if load and cfg is None:
+            with suppress(GhosthandError, OSError):
+                cfg = self.settings
+        target = cfg.target if cfg else None
+        return {"request_id": uuid4().hex[:12], "target": target, location: path}
+
+    @asynccontextmanager
+    async def _request(
+        self, location: str, path: str
+    ) -> AsyncGenerator[dict[str, Any]]:
+        details = self._request_details(location, path)
+        try:
+            details["target"] = self.settings.target
+            yield details
+        except GhosthandError as exc:
+            exc.details = {**details, **exc.details}
+            raise
+        except _MISSING_PATH + (asyncssh.SFTPNotADirectory,) as exc:
+            raise GhosthandError(
+                "PATH_NOT_FOUND", "File or directory does not exist", **details
+            ) from exc
+        except asyncssh.HostKeyNotVerifiable as exc:
+            raise GhosthandError(
+                "HOST_KEY_FAILED", "SSH host key verification failed", **details
+            ) from exc
+        except (
+            asyncssh.PermissionDenied,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+        ) as exc:
+            raise GhosthandError(
+                "AUTH_FAILED",
+                "SSH authentication or private key loading failed",
+                **details,
+            ) from exc
+        except asyncssh.SFTPPermissionDenied as exc:
+            raise GhosthandError(
+                "PERMISSION_DENIED", "Remote file access denied", **details
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            raise GhosthandError(
+                "TIMEOUT", "SSH operation timed out", **details
+            ) from exc
+        except _RECONNECT_ERRORS as exc:
+            raise GhosthandError(
+                "CONNECTION_FAILED", "SSH connection or channel failed", **details
+            ) from exc
+        except (asyncssh.SFTPError, OSError) as exc:
+            raise GhosthandError(
+                "IO_ERROR", "Remote file operation failed", **details
+            ) from exc
+
     async def _close(self) -> None:
         sftp, connection = self._sftp, self._connection
         self._sftp = None
@@ -163,7 +327,7 @@ class SSHProject:
     @asynccontextmanager
     async def _session(
         self,
-    ) -> AsyncIterator[
+    ) -> AsyncGenerator[
         tuple[asyncssh.SSHClientConnection, asyncssh.SFTPClient, PurePosixPath]
     ]:
         async with self._connection_lock:
@@ -194,7 +358,28 @@ class SSHProject:
                 logger.info(
                     "Connecting AsyncSSH to %s@%s:%d", cfg.user, cfg.host, cfg.port
                 )
-                connection = await asyncssh.connect(cfg.host, **connect_kwargs)
+                try:
+                    connection = await asyncssh.connect(cfg.host, **connect_kwargs)
+                except FileNotFoundError as exc:
+                    raise GhosthandError(
+                        "CONFIG_INVALID", "SSH known_hosts or key file does not exist"
+                    ) from exc
+                except (
+                    asyncssh.PermissionDenied,
+                    asyncssh.HostKeyNotVerifiable,
+                    asyncssh.KeyImportError,
+                    asyncssh.KeyEncryptionError,
+                    asyncio.TimeoutError,
+                ):
+                    raise
+                except (OSError, asyncssh.Error) as exc:
+                    raise GhosthandError(
+                        "CONNECTION_FAILED", "SSH connection failed"
+                    ) from exc
+                except ValueError as exc:
+                    raise GhosthandError(
+                        "CONFIG_INVALID", "SSH connection configuration is invalid"
+                    ) from exc
                 self._connection = connection
                 try:
                     self._sftp = await connection.start_sftp_client()
@@ -202,8 +387,9 @@ class SSHProject:
                     if not self._root.is_absolute() or not await self._sftp.isdir(
                         str(self._root)
                     ):
-                        raise ValueError(
-                            "REMOTE_PROJECT_ROOT must resolve to a directory"
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND",
+                            "REMOTE_PROJECT_ROOT must resolve to a directory",
                         )
                 except BaseException:
                     await self._close()
@@ -238,13 +424,15 @@ class SSHProject:
     @staticmethod
     def _relative(value: str) -> PurePosixPath:
         if not value or "\0" in value or "\\" in value:
-            raise ValueError(
-                "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'"
+            raise GhosthandError(
+                "INVALID_ARGUMENT",
+                "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
             )
         path = PurePosixPath(value)
         if path.is_absolute() or ".." in path.parts:
-            raise ValueError(
-                "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'"
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT",
+                "Expected a relative POSIX path within REMOTE_PROJECT_ROOT without '..'",
             )
         return path
 
@@ -256,7 +444,9 @@ class SSHProject:
     ) -> PurePosixPath:
         resolved = PurePosixPath(await sftp.realpath(str(root / path)))
         if not resolved.is_relative_to(root) or ".." in resolved.parts:
-            raise ValueError("Path resolves outside REMOTE_PROJECT_ROOT")
+            raise GhosthandError(
+                "PATH_OUTSIDE_ROOT", "Path resolves outside REMOTE_PROJECT_ROOT"
+            )
         return resolved
 
     async def _run(
@@ -265,28 +455,43 @@ class SSHProject:
         command: str,
         cwd: PurePosixPath,
         timeout: int,
+        *,
+        search: bool = False,
     ) -> dict[str, Any]:
         limit = self.settings.output_limit
-        stdout: list[str] = []
-        stderr: list[str] = []
+        stdout = OutputBuffer(limit)
+        stderr = OutputBuffer(limit)
 
-        async def drain(reader: asyncssh.SSHReader, output: list[str]) -> None:
-            remaining = limit + 1
+        async def drain(reader: asyncssh.SSHReader, output: OutputBuffer) -> None:
             while chunk := await reader.read(8192):
-                if remaining:
-                    output.append(chunk[:remaining])
-                    remaining -= len(output[-1])
+                output.append(chunk)
 
         process = None
+        group = None
 
         async def run() -> int | None:
-            nonlocal process
+            nonlocal process, group
+            # Wait for the isolated process group ID before starting the command.
+            wrapper = (
+                'printf "%s\\n" "$$" >&2; '
+                'IFS= read -r start && [ "$start" = start ] || exit 125; '
+                'exec "${SHELL:-/bin/sh}" -c "$1"'
+            )
             process = await connection.create_process(
-                f"cd -P {shlex.quote(str(cwd))} || exit; {command}",
+                f"cd -P {shlex.quote(str(cwd))} || exit; "
+                f"exec setsid --wait sh -c {shlex.quote(wrapper)} sh {shlex.quote(command)}",
                 request_pty=False,
                 encoding="utf-8",
                 errors="replace",
             )
+            header = (await process.stderr.readline()).rstrip("\n")
+            if not header.isascii() or not header.isdecimal() or int(header) <= 1:
+                raise GhosthandError(
+                    "EXEC_START_FAILED",
+                    "Could not start an isolated remote process group",
+                )
+            group = int(header)
+            process.stdin.write("start\n")
             process.stdin.write_eof()
             readers = [
                 asyncio.create_task(drain(process.stdout, stdout)),
@@ -301,143 +506,223 @@ class SSHProject:
                     reader.cancel()
                 await asyncio.gather(*readers, return_exceptions=True)
 
+        async def cancel_group() -> str:
+            control = await connection.create_process(
+                f"sh -c {shlex.quote(_CANCEL_GROUP)} sh {group}",
+                request_pty=False,
+            )
+            try:
+                control.stdin.write_eof()
+                await control.wait_closed()
+                if control.returncode == 0:
+                    return "terminated"
+                if control.returncode == 1:
+                    return "still_running"
+                return "unknown"
+            finally:
+                control.close()
+
         async with self._exec_slots:
             started = monotonic()
             timed_out = False
             try:
                 exit_code = await asyncio.wait_for(run(), timeout)
+                state = "exited" if exit_code is not None else "unknown"
             except asyncio.TimeoutError:
                 exit_code = None
                 timed_out = True
+                state = "unknown"
+                if group is not None:
+                    try:
+                        state = await asyncio.wait_for(cancel_group(), 3)
+                    except (asyncssh.Error, asyncio.TimeoutError, OSError):
+                        pass
             finally:
                 if process is not None:
                     process.close()
 
-        out, err = "".join(stdout), "".join(stderr)
         return {
             "exit_code": exit_code,
-            "stdout": out[:limit],
-            "stderr": err[:limit],
-            "stdout_truncated": len(out) > limit,
-            "stderr_truncated": len(err) > limit,
+            "stdout": stdout.head if search else stdout.display(),
+            "stderr": stderr.display(),
+            "stdout_truncated": stdout.total > limit,
+            "stderr_truncated": stderr.total > limit,
             "duration_ms": round((monotonic() - started) * 1000),
             "timed_out": timed_out,
+            "process_state": state,
         }
+
+    @staticmethod
+    def _with_exec_details(
+        result: dict[str, Any], details: dict[str, Any]
+    ) -> dict[str, Any]:
+        payload = {**result, **details}
+        if result["timed_out"]:
+            payload["error_code"] = "TIMEOUT"
+        return payload
 
     async def ssh_exec(
         self, command: str, cwd: str = ".", timeout: int = 30
     ) -> dict[str, Any]:
         """Run a non-interactive shell command from a project-relative directory."""
-        path = self._relative(cwd)
-        if timeout < 1 or not command.strip() or "\0" in command:
-            raise ValueError("Provide a nonempty command and a positive timeout")
-        async with self._session() as (connection, sftp, root):
-            directory = await self._resolve(sftp, root, path)
-            if not await sftp.isdir(str(directory)):
-                raise ValueError("cwd must be a directory")
-            return await self._run(connection, command, directory, timeout)
+        async with self._request("cwd", cwd) as details:
+            path = self._relative(cwd)
+            if timeout < 1 or not command.strip() or "\0" in command:
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "Provide a nonempty command and a positive timeout",
+                )
+            async with self._session() as (connection, sftp, root):
+                details["cwd"] = str(root / path)
+                directory = await self._resolve(sftp, root, path)
+                details["cwd"] = str(directory)
+                if not await sftp.isdir(str(directory)):
+                    raise GhosthandError("PATH_NOT_FOUND", "cwd must be a directory")
+                result = await self._run(connection, command, directory, timeout)
+            return self._with_exec_details(result, details)
 
     async def ssh_search(
-        self, pattern: str, sub_path: str = ".", max_results: int = 50
+        self,
+        pattern: str,
+        sub_path: str = ".",
+        max_results: int = 50,
+        include_hidden: bool = False,
     ) -> dict[str, Any]:
-        """Search literal text within a project path using rg, falling back to git grep or grep."""
-        path = self._relative(sub_path)
-        if not pattern or "\0" in pattern or "\n" in pattern or max_results < 1:
-            raise ValueError(
-                "Provide a nonempty single-line pattern and a positive max_results"
-            )
-        needle = shlex.quote(pattern)
+        """Search literal text. Include hidden files on request while honoring ignore rules."""
+        async with self._request("path", sub_path) as details:
+            path = self._relative(sub_path)
+            if not pattern or "\0" in pattern or "\n" in pattern or max_results < 1:
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "Provide a nonempty single-line pattern and a positive max_results",
+                )
+            needle = shlex.quote(pattern)
 
-        async def _op(
-            connection: asyncssh.SSHClientConnection,
-            sftp: asyncssh.SFTPClient,
-            root: PurePosixPath,
-        ) -> dict[str, Any]:
-            resolved = await self._resolve(sftp, root, path)
-            if (await sftp.stat(str(resolved))).type not in (
-                FILEXFER_TYPE_REGULAR,
-                FILEXFER_TYPE_DIRECTORY,
-            ):
-                raise ValueError("sub_path must be a regular file or directory")
-            rel = str(resolved.relative_to(root))
-            target = shlex.quote("." if rel == "." else f"./{rel}")
-            command = (
-                "if command -v rg >/dev/null 2>&1; then "
-                f"rg --no-config --color=never -n -H -F -- {needle} {target}; "
-                "elif command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then "
-                f"git grep --no-color -n -F -e {needle} -- {target}; "
-                "else "
-                f"grep -rnHIF -- {needle} {target}; "
-                "fi"
-            )
-            return await self._run(connection, command, root, timeout=30)
+            async def _op(
+                connection: asyncssh.SSHClientConnection,
+                sftp: asyncssh.SFTPClient,
+                root: PurePosixPath,
+            ) -> dict[str, Any]:
+                details["path"] = str(root / path)
+                resolved = await self._resolve(sftp, root, path)
+                details["path"] = str(resolved)
+                kind = (await sftp.stat(str(resolved))).type
+                if kind not in (FILEXFER_TYPE_REGULAR, FILEXFER_TYPE_DIRECTORY):
+                    raise GhosthandError(
+                        "INVALID_ARGUMENT",
+                        "sub_path must be a regular file or directory",
+                    )
+                rel = resolved.relative_to(root)
+                hidden = " --hidden" if include_hidden else ""
+                rg_opts = f"--no-require-git{hidden}"
+                rg = "rg --no-config --color=never --null -n -H -F"
+                if rel == PurePosixPath("."):
+                    rg_command = f"{rg} {rg_opts} -- {needle} ."
+                else:
+                    # Explicit rg paths bypass ignore rules. Filter root's eligible file list first.
+                    scope = shlex.quote(f"./{rel}")
+                    select = shlex.quote(
+                        r'BEGIN { RS = ORS = "\0"; scope = ENVIRON["GHOSTHAND_SCOPE"] } '
+                        '$0 == scope || index($0, scope "/") == 1'
+                    )
+                    batch = shlex.quote(
+                        f'pattern=$1; shift; {rg} -- "$pattern" "$@"; [ "$?" -le 1 ]'
+                    )
+                    rg_command = (
+                        f"rg --no-config {rg_opts} --files -0 . | GHOSTHAND_SCOPE={scope} awk {select} | "
+                        f"xargs -0 -r sh -c {batch} sh {needle}"
+                    )
+                exclusions = (
+                    ""
+                    if include_hidden
+                    else " ':(glob,exclude)**/.*' ':(glob,exclude)**/.*/**'"
+                )
+                literal_target = shlex.quote(":(literal)" + str(rel))
+                git = (
+                    "git grep --no-index --exclude-standard --no-color "
+                    f"--null -n -F -I -e {needle} -- {literal_target}{exclusions}"
+                )
+                grep_hidden = (
+                    "" if include_hidden else " --exclude='.*' --exclude-dir='.*'"
+                )
+                grep_target = shlex.quote(
+                    "." if rel == PurePosixPath(".") else f"./{rel}"
+                )
+                grep = f"grep -rnHIF -Z{grep_hidden} -- {needle} {grep_target}"
+                command = (
+                    f"if command -v rg >/dev/null 2>&1; then {rg_command}; "
+                    f"elif command -v git >/dev/null 2>&1; then {git}; "
+                    f"else {grep}; fi"
+                )
+                return await self._run(
+                    connection, command, root, timeout=30, search=True
+                )
 
-        result = await self._run_idempotent(_op)
-        output = result.pop("stdout")
-        matches = output.splitlines()
-        truncated = result.pop("stdout_truncated")
-        if truncated and matches and not output.endswith("\n"):
-            matches.pop()
-        result["matches"] = matches[:max_results]
-        result["truncated"] = truncated or len(matches) > max_results
-        return result
+            result = await self._run_idempotent(_op)
+            output = result.pop("stdout")
+            truncated = result.pop("stdout_truncated")
+            matches = []
+            while output and len(matches) <= max_results:
+                filename, separator, record = output.partition("\0")
+                row, newline, output = record.partition("\n")
+                if not separator or not newline:
+                    break
+                line, _, text = row.replace("\0", ":", 1).partition(":")
+                if (
+                    line.isdecimal()
+                    and "\\" not in filename
+                    and "\ufffd" not in filename
+                ):
+                    matches.append(
+                        {
+                            "path": str(PurePosixPath(filename)),
+                            "line": int(line),
+                            "text": text.removesuffix("\r"),
+                        }
+                    )
+            if not matches and not truncated and result["exit_code"] == 0:
+                result["exit_code"] = 1
+            result["matches"] = matches[:max_results]
+            result["truncated"] = truncated or len(matches) > max_results
+            return self._with_exec_details(result, details)
 
     async def ssh_read_file(
         self, rel_path: str, start_line: int = 1, end_line: int = 200
     ) -> dict[str, Any]:
         """Read a 1-based inclusive line range and return full-file sha256 and total line count."""
-        path = self._relative(rel_path)
-        if start_line < 1 or end_line < start_line:
-            raise ValueError("Expected 1 <= start_line <= end_line")
+        async with self._request("path", rel_path) as details:
+            path = self._relative(rel_path)
+            if start_line < 1 or end_line < start_line:
+                raise GhosthandError(
+                    "INVALID_ARGUMENT", "Expected 1 <= start_line <= end_line"
+                )
 
-        async def _op(
-            _connection: asyncssh.SSHClientConnection,
-            sftp: asyncssh.SFTPClient,
-            root: PurePosixPath,
-        ) -> bytes:
-            resolved = str(await self._resolve(sftp, root, path))
-            if not await sftp.isfile(resolved):
-                raise ValueError("rel_path must be a regular file")
-            async with sftp.open(resolved, "rb") as file:
-                data = await file.read()
-            return data.encode("utf-8") if isinstance(data, str) else bytes(data)
+            async def _op(
+                _connection: asyncssh.SSHClientConnection,
+                sftp: asyncssh.SFTPClient,
+                root: PurePosixPath,
+            ) -> bytes:
+                details["path"] = str(root / path)
+                resolved = str(await self._resolve(sftp, root, path))
+                details["path"] = resolved
+                if not await sftp.isfile(resolved):
+                    raise GhosthandError(
+                        "PATH_NOT_FOUND", "rel_path must be a regular file"
+                    )
+                async with sftp.open(resolved, "rb") as file:
+                    data = await file.read()
+                return data.encode("utf-8") if isinstance(data, str) else bytes(data)
 
-        raw_bytes = await self._run_idempotent(_op)
-        lines = raw_bytes.splitlines(keepends=True)
-        return {
-            "content": b"".join(lines[start_line - 1 : end_line]).decode(
-                "utf-8", errors="replace"
-            ),
-            "total_lines": len(lines),
-            "sha256": sha256(raw_bytes).hexdigest(),
-        }
-
-    async def _atomic_replace(
-        self,
-        sftp: asyncssh.SFTPClient,
-        temporary: str,
-        destination: str,
-        existed: bool,
-    ) -> str:
-        if not existed:
-            await sftp.rename(temporary, destination)
-            return "rename"
-        try:
-            await sftp.posix_rename(temporary, destination)
-            return "posix_rename"
-        except asyncssh.SFTPOpUnsupported:
-            # Fallback for SFTP servers lacking posix-rename@openssh.com: swap via temporary backup.
-            backup = f"{destination}.bak.{uuid4().hex[:8]}"
-            await sftp.rename(destination, backup)
-            try:
-                await sftp.rename(temporary, destination)
-            except Exception:
-                with suppress(Exception):
-                    await sftp.rename(backup, destination)
-                raise
-            with suppress(Exception):
-                await sftp.remove(backup)
-            return "rename_fallback"
+            raw_bytes = await self._run_idempotent(_op)
+            lines = raw_bytes.splitlines(keepends=True)
+            return {
+                "content": b"".join(lines[start_line - 1 : end_line]).decode(
+                    "utf-8", errors="replace"
+                ),
+                "total_lines": len(lines),
+                "sha256": sha256(raw_bytes).hexdigest(),
+                **details,
+            }
 
     async def _ensure_parent_dir(
         self,
@@ -448,7 +733,7 @@ class SSHProject:
         """Resolve an existing parent directory within root, or create missing segments safely."""
         try:
             return await self._resolve(sftp, root, rel_parent)
-        except asyncssh.SFTPNoSuchFile:
+        except _MISSING_PATH:
             current = root
             for part in rel_parent.parts:
                 if part in ("", "."):
@@ -457,9 +742,17 @@ class SSHProject:
                 try:
                     attrs = await sftp.lstat(str(next_path))
                     if attrs.type != FILEXFER_TYPE_DIRECTORY:
-                        raise ValueError("Parent path component is not a directory")
-                except asyncssh.SFTPNoSuchFile:
-                    await sftp.mkdir(str(next_path))
+                        raise GhosthandError(
+                            "PATH_NOT_FOUND", "Parent path component is not a directory"
+                        )
+                except _MISSING_PATH:
+                    try:
+                        await sftp.mkdir(str(next_path))
+                    except (asyncssh.SFTPFileAlreadyExists, asyncssh.SFTPFailure):
+                        if (
+                            await sftp.lstat(str(next_path))
+                        ).type != FILEXFER_TYPE_DIRECTORY:
+                            raise
                 current = next_path
             return await self._resolve(sftp, root, rel_parent)
 
@@ -468,60 +761,197 @@ class SSHProject:
         rel_path: str,
         content: str,
         expected_sha256: str | None = None,
+        create_only: bool = False,
     ) -> dict[str, Any]:
-        """Write UTF-8 atomically with optional SHA-256 conflict protection."""
-        path = self._relative(rel_path)
-        if path == PurePosixPath("."):
-            raise ValueError("rel_path must name a file")
-        data = content.encode("utf-8")
+        """Write UTF-8 atomically with optional SHA-256 or create-only protection."""
+        async with self._request("path", rel_path) as details:
+            path = self._relative(rel_path)
+            if path == PurePosixPath("."):
+                raise GhosthandError("INVALID_ARGUMENT", "rel_path must name a file")
+            if create_only and expected_sha256 is not None:
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "create_only and expected_sha256 are mutually exclusive",
+                )
+            if expected_sha256 is not None and not re.fullmatch(
+                r"[0-9a-fA-F]{64}", expected_sha256
+            ):
+                raise GhosthandError(
+                    "INVALID_ARGUMENT",
+                    "expected_sha256 must be a 64-digit hexadecimal hash",
+                )
+            data = content.encode("utf-8")
 
-        async with self._write_lock, self._session() as (_, sftp, root):
-            parent = await self._ensure_parent_dir(sftp, root, path.parent)
-            destination = str(parent / path.name)
-            try:
-                existing = await sftp.lstat(destination)
-            except asyncssh.SFTPNoSuchFile:
+            async with self._write_lock, self._session() as (_, sftp, root):
+                details["path"] = str(root / path)
+                parent = await self._ensure_parent_dir(sftp, root, path.parent)
+                destination = str(parent / path.name)
+                details["path"] = destination
                 existing = None
+                with suppress(*_MISSING_PATH):
+                    existing = await sftp.lstat(destination)
 
-            if existing is not None and existing.type != FILEXFER_TYPE_REGULAR:
-                raise ValueError("Existing destination must be a regular file")
-            if expected_sha256 is not None:
-                if existing is None:
-                    raise ValueError("SHA-256 conflict: destination does not exist")
-                async with sftp.open(destination, "rb") as file:
-                    raw = await file.read()
-                current_bytes = (
-                    raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
-                )
-                if sha256(current_bytes).hexdigest() != expected_sha256:
-                    raise ValueError("SHA-256 conflict: destination has changed")
+                if create_only and existing is not None:
+                    raise GhosthandError("TARGET_EXISTS", "Destination already exists")
+                if existing is not None and existing.type != FILEXFER_TYPE_REGULAR:
+                    raise GhosthandError(
+                        "INVALID_ARGUMENT",
+                        "Existing destination must be a regular file",
+                    )
+                if expected_sha256 is not None:
+                    current_sha256 = None
+                    if existing is not None:
+                        async with sftp.open(destination, "rb") as file:
+                            raw = await file.read()
+                        current_sha256 = sha256(
+                            raw.encode("utf-8") if isinstance(raw, str) else raw
+                        ).hexdigest()
+                    if current_sha256 != expected_sha256.lower():
+                        raise GhosthandError(
+                            "SHA256_CONFLICT",
+                            "SHA-256 conflict: destination has changed or is missing",
+                            current_sha256=current_sha256,
+                        )
 
-            temporary = str(parent / f".ssh-mcp-{uuid4().hex}.tmp")
-            created = False
-            try:
-                async with sftp.open(
-                    temporary, "xb", attrs=asyncssh.SFTPAttrs(permissions=0o600)
-                ) as file:
-                    created = True
-                    if await file.write(data) != len(data):
-                        raise OSError("Incomplete SFTP write")
-                if existing is not None and existing.permissions is not None:
-                    with suppress(asyncssh.SFTPOpUnsupported):
-                        await sftp.chmod(temporary, S_IMODE(existing.permissions))
-                atomic_method = await self._atomic_replace(
-                    sftp, temporary, destination, existing is not None
-                )
+                temporary = str(parent / f".ssh-mcp-{uuid4().hex}.tmp")
                 created = False
-            finally:
-                if created:
-                    with suppress(asyncssh.SFTPError):
-                        await sftp.remove(temporary)
+                try:
+                    async with sftp.open(
+                        temporary, "xb", attrs=asyncssh.SFTPAttrs(permissions=0o600)
+                    ) as file:
+                        created = True
+                        if await file.write(data) != len(data):
+                            raise GhosthandError("IO_ERROR", "Incomplete SFTP write")
+                    if existing is not None and existing.permissions is not None:
+                        with suppress(asyncssh.SFTPOpUnsupported):
+                            await sftp.chmod(temporary, S_IMODE(existing.permissions))
+                    try:
+                        if create_only:
+                            try:
+                                await sftp.link(temporary, destination)
+                                atomic_method = "hardlink"
+                            except asyncssh.SFTPOpUnsupported:
+                                await sftp.rename(temporary, destination)
+                                atomic_method = "rename"
+                            except asyncssh.SFTPFileAlreadyExists as exc:
+                                raise GhosthandError(
+                                    "TARGET_EXISTS", "Destination already exists"
+                                ) from exc
+                            except asyncssh.SFTPFailure as exc:
+                                with suppress(*_MISSING_PATH):
+                                    await sftp.lstat(destination)
+                                    raise GhosthandError(
+                                        "TARGET_EXISTS", "Destination already exists"
+                                    ) from exc
+                                raise
+                        elif existing is None:
+                            await sftp.rename(temporary, destination)
+                            atomic_method = "rename"
+                        else:
+                            await sftp.posix_rename(temporary, destination)
+                            atomic_method = "posix_rename"
+                    except asyncssh.SFTPOpUnsupported as exc:
+                        raise GhosthandError(
+                            "ATOMIC_UNSUPPORTED",
+                            "Server does not support the required atomic write operation",
+                        ) from exc
+                    created = atomic_method == "hardlink"
+                finally:
+                    if created:
+                        with suppress(asyncssh.SFTPError):
+                            await sftp.remove(temporary)
 
-        return {
-            "bytes_written": len(data),
-            "sha256": sha256(data).hexdigest(),
-            "atomic_method": atomic_method,
-        }
+            return {
+                "bytes_written": len(data),
+                "sha256": sha256(data).hexdigest(),
+                "atomic_method": atomic_method,
+                **details,
+            }
+
+
+def _summarize_result(name: str, payload: dict[str, Any]) -> str:
+    if name == "ssh_exec":
+        return (
+            f"target={payload['target']} cwd={payload['cwd']} "
+            f"exit_code={payload['exit_code']} process_state={payload['process_state']} "
+            f"timed_out={payload['timed_out']} duration_ms={payload['duration_ms']}"
+        )
+    if name == "ssh_search":
+        return (
+            f"target={payload['target']} path={payload['path']} "
+            f"matches={len(payload['matches'])} truncated={payload['truncated']} "
+            f"exit_code={payload['exit_code']}"
+        )
+    if name == "ssh_read_file":
+        return (
+            f"target={payload['target']} path={payload['path']} "
+            f"total_lines={payload['total_lines']} sha256={payload['sha256']}"
+        )
+    if name == "ssh_write_file":
+        return (
+            f"target={payload['target']} path={payload['path']} "
+            f"bytes_written={payload['bytes_written']} sha256={payload['sha256']} "
+            f"atomic_method={payload['atomic_method']}"
+        )
+    return json.dumps(payload, ensure_ascii=False)
+
+
+class GhosthandMCP(FastMCP):
+    def __init__(self, project: SSHProject, **kwargs: Any):
+        self.project = project
+        super().__init__("ghosthand-mcp", **kwargs)
+
+    async def call_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+        try:
+            result = await super().call_tool(name, arguments)
+        except ToolError as exc:
+            cause = exc.__cause__
+            if isinstance(cause, GhosthandError):
+                payload = cause.payload()
+            elif isinstance(cause, ValidationError):
+                path_param = {"ssh_exec": "cwd", "ssh_search": "sub_path"}.get(
+                    name, "rel_path"
+                )
+                location = "cwd" if name == "ssh_exec" else "path"
+                path = arguments.get(
+                    path_param, "." if path_param != "rel_path" else None
+                )
+                details = self.project._request_details(
+                    location, path if isinstance(path, str) else None, load=True
+                )
+                details["fields"] = [
+                    list(error["loc"]) for error in cause.errors(include_input=False)
+                ]
+                payload = GhosthandError(
+                    "INVALID_ARGUMENT", "Invalid tool arguments", **details
+                ).payload()
+            else:
+                raise
+            return CallToolResult(
+                content=[
+                    TextContent(
+                        type="text", text=json.dumps(payload, ensure_ascii=False)
+                    )
+                ],
+                structuredContent=payload,
+                isError=True,
+            )
+
+        if not isinstance(result, tuple) or not isinstance(result[1], dict):
+            return result
+        payload = result[1]
+        cfg = self.project.__dict__.get("settings")
+        compat_full = cfg.compat_full_content if cfg is not None else False
+        summary = (
+            json.dumps(payload, ensure_ascii=False)
+            if compat_full
+            else _summarize_result(name, payload)
+        )
+        return CallToolResult(
+            content=[TextContent(type="text", text=summary)],
+            structuredContent=payload,
+            isError=False,
+        )
 
 
 def create_server(project: SSHProject | None = None) -> FastMCP:
@@ -534,7 +964,7 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
         finally:
             await target._close()
 
-    server = FastMCP("ghosthand-mcp", lifespan=lifespan)
+    server = GhosthandMCP(target, lifespan=lifespan)
     for tool in (
         target.ssh_exec,
         target.ssh_search,

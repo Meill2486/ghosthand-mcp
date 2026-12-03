@@ -1,9 +1,11 @@
 import asyncio
 from contextlib import asynccontextmanager
 from hashlib import sha256
+import json
 import os
 from pathlib import Path, PurePosixPath
 import shlex
+import shutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -18,7 +20,7 @@ from asyncssh.constants import (
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from server import OUTPUT_LIMIT, SSHProject, Settings
+from server import GhosthandError, OUTPUT_LIMIT, SSHProject, Settings
 
 
 ROOT = "/srv/project"
@@ -28,9 +30,12 @@ pytestmark = pytest.mark.asyncio
 
 def process(stdout="", stderr="", exit_code=0):
     return SimpleNamespace(
-        stdin=SimpleNamespace(write_eof=Mock()),
+        stdin=SimpleNamespace(write=Mock(), write_eof=Mock()),
         stdout=SimpleNamespace(read=AsyncMock(side_effect=[stdout, ""] if stdout else [""])),
-        stderr=SimpleNamespace(read=AsyncMock(side_effect=[stderr, ""] if stderr else [""])),
+        stderr=SimpleNamespace(
+            readline=AsyncMock(return_value="123\n"),
+            read=AsyncMock(side_effect=[stderr, ""] if stderr else [""]),
+        ),
         wait_closed=AsyncMock(),
         returncode=exit_code,
         close=Mock(),
@@ -52,6 +57,7 @@ def remote(monkeypatch):
         chmod=AsyncMock(),
         posix_rename=AsyncMock(),
         rename=AsyncMock(),
+        link=AsyncMock(),
         remove=AsyncMock(),
         exit=Mock(),
     )
@@ -122,8 +128,9 @@ async def test_lost_sftp_session_reconnects_on_next_exec(remote):
     project, connect, connection, sftp = remote
     await project.ssh_exec("true")
     sftp.realpath.side_effect = asyncssh.SFTPConnectionLost("closed")
-    with pytest.raises(asyncssh.SFTPConnectionLost):
+    with pytest.raises(GhosthandError) as error:
         await project.ssh_exec("true")
+    assert error.value.error_code == "CONNECTION_FAILED"
     assert connect.await_count == 1
     connection.close.assert_called_once()
     sftp.realpath.side_effect = lambda path: path
@@ -221,38 +228,48 @@ async def test_canonical_root_blocks_symlink_and_prefix_escape(remote):
         project.ssh_read_file("jump"),
         project.ssh_write_file("jump/file", "text"),
     ):
-        with pytest.raises(ValueError, match="outside"):
+        with pytest.raises(GhosthandError, match="outside") as error:
             await call
+        assert error.value.error_code == "PATH_OUTSIDE_ROOT"
+        assert error.value.details["target"] == "developer@example.com:22"
     sftp.open.assert_not_called()
 
 
 async def test_exec_captures_independent_streams_and_quotes_cwd(remote):
     project, _, connection, _ = remote
-    running = process("x" * (OUTPUT_LIMIT + 1), "diagnostic", 7)
+    running = process("start:" + "x" * OUTPUT_LIMIT + ":end", "diagnostic", 7)
     connection.create_process.side_effect = None
     connection.create_process.return_value = running
     cwd = "it's here"
     result = await project.ssh_exec("work; more", cwd=cwd)
-    assert result == {
-        "exit_code": 7,
-        "stdout": "x" * OUTPUT_LIMIT,
-        "stderr": "diagnostic",
-        "stdout_truncated": True,
-        "stderr_truncated": False,
-        "timed_out": False,
-        "duration_ms": result["duration_ms"],
-    }
-    connection.create_process.assert_awaited_once_with(
-        f"cd -P {shlex.quote(f'{ROOT}/{cwd}')} || exit; work; more",
-        request_pty=False,
-        encoding="utf-8",
-        errors="replace",
+    assert result["exit_code"] == 7
+    assert result["process_state"] == "exited"
+    assert result["stderr"] == "diagnostic"
+    assert not result["stderr_truncated"]
+    assert not result["timed_out"]
+    assert result["stdout_truncated"]
+    assert len(result["stdout"]) == OUTPUT_LIMIT
+    before, marker, after = result["stdout"].split("\n")
+    assert before.startswith("start:") and after.endswith(":end")
+    assert f"{OUTPUT_LIMIT + 10 - len(before + after)} characters omitted" in marker
+    assert result["cwd"] == f"{ROOT}/{cwd}"
+    assert result["request_id"]
+    assert result["target"] == "developer@example.com:22"
+    command = connection.create_process.call_args.args[0]
+    assert command.startswith(
+        f"cd -P {shlex.quote(f'{ROOT}/{cwd}')} || exit; exec setsid --wait "
     )
+    assert shlex.split(command)[-1] == "work; more"
+    running.stdin.write.assert_called_once_with("start\n")
     running.stdin.write_eof.assert_called_once()
     running.close.assert_called_once()
 
 
-async def test_exec_timeout_closes_channel_and_keeps_partial_output(remote):
+@pytest.mark.parametrize(
+    ("status", "state"),
+    [(0, "terminated"), (1, "still_running"), (2, "unknown")],
+)
+async def test_exec_timeout_cancels_group_and_keeps_partial_output(remote, status, state):
     project, _, connection, _ = remote
     running = process()
 
@@ -262,30 +279,165 @@ async def test_exec_timeout_closes_channel_and_keeps_partial_output(remote):
         await asyncio.Event().wait()
 
     running.stdout.read.side_effect = stdout
-    connection.create_process.side_effect = None
-    connection.create_process.return_value = running
+    control = process(exit_code=status)
+    connection.create_process.side_effect = [running, control]
     result = await project.ssh_exec("long-running", timeout=1)
     running.close.assert_called_once()
     assert result["exit_code"] is None
     assert result["timed_out"]
+    assert result["error_code"] == "TIMEOUT"
+    assert result["process_state"] == state
+    assert result["request_id"]
     assert result["stdout"] == "partial"
+    control.close.assert_called_once()
+    cancel = shlex.split(connection.create_process.call_args.args[0])
+    assert cancel[-1] == "123"
+    assert cancel[2].index("kill -TERM") < cancel[2].index("kill -KILL")
 
 
-async def test_search_includes_rg_git_grep_and_grep_fallbacks_and_limits_matches(remote):
+async def test_timeout_before_group_id_does_not_start_command(remote):
+    project, _, connection, _ = remote
+    running = process()
+
+    async def await_group():
+        await asyncio.Event().wait()
+
+    running.stderr.readline.side_effect = await_group
+    connection.create_process.side_effect = None
+    connection.create_process.return_value = running
+    result = await project.ssh_exec("long-running", timeout=1)
+    assert result["timed_out"]
+    assert result["process_state"] == "unknown"
+    connection.create_process.assert_awaited_once()
+    running.stdin.write.assert_not_called()
+    running.close.assert_called_once()
+
+
+@pytest.fixture
+async def linux_shell(tmp_path):
+    launcher = []
+    if os.name == "nt":
+        if not shutil.which("wsl.exe"):
+            pytest.skip("process-group verification requires Linux or WSL")
+        launcher = ["wsl.exe", "--exec"]
+
+    async def spawn(command):
+        return await asyncio.create_subprocess_exec(
+            *launcher,
+            "sh",
+            "-c",
+            command,
+            cwd=tmp_path,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+    check = await spawn("command -v setsid >/dev/null && command -v git >/dev/null && pwd")
+    cwd, _ = await asyncio.wait_for(check.communicate(), 15)
+    if check.returncode:
+        pytest.skip("process-group verification requires Linux setsid and git")
+    return spawn, cwd.decode().strip()
+
+
+def shell_connection(spawn):
+    async def create_process(command, **_kwargs):
+        proc = await spawn(command)
+
+        def text_reader(reader):
+            async def read(size):
+                return (await reader.read(size)).decode()
+
+            async def readline():
+                return (await reader.readline()).decode()
+
+            return SimpleNamespace(read=read, readline=readline)
+
+        class Process:
+            stdin = SimpleNamespace(
+                write=lambda text: proc.stdin.write(text.encode()),
+                write_eof=proc.stdin.close,
+            )
+            stdout = text_reader(proc.stdout)
+            stderr = text_reader(proc.stderr)
+            wait_closed = proc.wait
+            close = proc.stdin.close
+
+            @property
+            def returncode(self):
+                return proc.returncode
+
+        return Process()
+
+    return SimpleNamespace(create_process=create_process)
+
+
+async def test_exec_timeout_stops_real_linux_group_including_term_resistant_child(
+    linux_shell, tmp_path
+):
+    spawn, cwd = linux_shell
+    project = SSHProject(Settings("local", "test", PurePosixPath(cwd), "unused"))
+    command = (
+        "(trap '' TERM; while [ ! -e stop ]; do echo child >> child.log; sleep 0.05; done) & "
+        "while [ ! -e stop ]; do echo parent >> parent.log; sleep 0.05; done"
+    )
+    try:
+        result = await project._run(
+            shell_connection(spawn), command, PurePosixPath(cwd), timeout=2
+        )
+        assert result["timed_out"]
+        assert result["process_state"] == "terminated"
+        paths = [tmp_path / "parent.log", tmp_path / "child.log"]
+        contents = [path.read_bytes() for path in paths]
+        assert all(contents)
+        await asyncio.sleep(0.3)
+        assert [path.read_bytes() for path in paths] == contents
+    finally:
+        (tmp_path / "stop").touch()
+
+
+async def test_search_shell_applies_hidden_and_ignore_rules(
+    remote, linux_shell, tmp_path
+):
+    spawn, cwd = linux_shell
+    project, _, connection, sftp = remote
+    project.settings = Settings("local", "test", PurePosixPath(cwd), "unused")
+    local = shell_connection(spawn)
+    connection.create_process.side_effect = local.create_process
+    (tmp_path / ".gitignore").write_text("ignored\n", encoding="utf-8")
+    for name in ("visible", ".hidden", "ignored"):
+        (tmp_path / name).write_text("needle:more\n", encoding="utf-8")
+    assert (await project.ssh_search("needle"))["matches"] == [
+        {"path": "visible", "line": 1, "text": "needle:more"}
+    ]
+    assert {
+        match["path"]
+        for match in (await project.ssh_search("needle", include_hidden=True))["matches"]
+    } == {"visible", ".hidden"}
+    sftp.stat.return_value.type = FILEXFER_TYPE_REGULAR
+    assert (await project.ssh_search("needle", "ignored", include_hidden=True))["matches"] == []
+    assert (await project.ssh_search("needle", "visible"))["matches"][0]["path"] == "visible"
+
+
+async def test_search_builds_literal_commands_and_limits_structured_matches(remote):
     project, _, connection, sftp = remote
     sftp.stat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_REGULAR)
     connection.create_process.side_effect = None
-    connection.create_process.return_value = process("file:1:one\nfile:2:two\n")
-    pattern, path = "-x'; touch dummy", "a b"
-    result = await project.ssh_search(pattern, path, max_results=1)
-    command = connection.create_process.call_args.args[0]
+    connection.create_process.return_value = process(
+        "./a:b\0" "1:one:two\n./a:b\0" "2:three\n"
+    )
+    pattern, path = "-x'; touch dummy", "a:b"
+    result = await project.ssh_search(pattern, path, max_results=1, include_hidden=True)
+    command = shlex.split(connection.create_process.call_args.args[0])[-1]
     q_pattern = shlex.quote(pattern)
-    q_path = shlex.quote(f"./{path}")
-    assert f"rg --no-config --color=never -n -H -F -- {q_pattern} {q_path}" in command
-    assert f"git grep --no-color -n -F -e {q_pattern} -- {q_path}" in command
-    assert f"grep -rnHIF -- {q_pattern} {q_path}" in command
-    assert result["matches"] == ["file:1:one"]
+    assert "--no-require-git --hidden --files -0" in command
+    assert f"--null -n -F -I -e {q_pattern} -- ':(literal){path}'" in command
+    assert f"grep -rnHIF -Z -- {q_pattern} {shlex.quote(f'./{path}')}" in command
+    assert result["matches"] == [{"path": path, "line": 1, "text": "one:two"}]
+    assert result["path"] == f"{ROOT}/{path}"
     assert result["truncated"]
+    mock_files(sftp, b"one:two\n")
+    assert (await project.ssh_read_file(result["matches"][0]["path"]))["content"] == "one:two\n"
 
 
 async def test_search_no_match_is_distinct_from_failure(remote):
@@ -304,7 +456,8 @@ async def test_read_returns_slice_and_hash_of_original_bytes(remote):
     project, _, _, sftp = remote
     original = b"one\r\n\xfftwo\nthree"
     events, _ = mock_files(sftp, original)
-    assert await project.ssh_read_file("file", 2, 2) == {
+    result = await project.ssh_read_file("file", 2, 2)
+    assert {k: result[k] for k in ("content", "total_lines", "sha256")} == {
         "content": "\ufffdtwo\n",
         "total_lines": 3,
         "sha256": sha256(original).hexdigest(),
@@ -332,7 +485,7 @@ async def test_existing_write_is_atomic_and_preserves_permissions(remote):
     sftp.chmod.assert_awaited_once_with(temporary, 0o640)
     sftp.posix_rename.assert_awaited_once_with(temporary, f"{ROOT}/file")
     writer.write.assert_awaited_once_with(new.encode())
-    assert result == {
+    assert {k: result[k] for k in ("bytes_written", "sha256", "atomic_method")} == {
         "bytes_written": len(new.encode()),
         "sha256": sha256(new.encode()).hexdigest(),
         "atomic_method": "posix_rename",
@@ -343,8 +496,11 @@ async def test_existing_write_is_atomic_and_preserves_permissions(remote):
 async def test_write_conflict_never_opens_a_temporary_file(remote):
     project, _, _, sftp = remote
     events, writer = mock_files(sftp, b"newer")
-    with pytest.raises(ValueError, match="SHA-256 conflict"):
+    with pytest.raises(GhosthandError, match="SHA-256 conflict") as error:
         await project.ssh_write_file("file", "mine", sha256(b"old").hexdigest())
+    assert error.value.error_code == "SHA256_CONFLICT"
+    assert error.value.details["current_sha256"] == sha256(b"newer").hexdigest()
+    assert error.value.details["path"] == f"{ROOT}/file"
     events.open.assert_called_once_with(f"{ROOT}/file", "rb")
     writer.write.assert_not_called()
     sftp.posix_rename.assert_not_called()
@@ -415,23 +571,23 @@ async def test_short_write_cleans_temp_without_replacing_destination(remote):
     events, writer = mock_files(sftp)
     writer.write.side_effect = None
     writer.write.return_value = 1
-    with pytest.raises(OSError, match="Incomplete SFTP write"):
+    with pytest.raises(GhosthandError, match="Incomplete SFTP write") as error:
         await project.ssh_write_file("file", "new")
+    assert error.value.error_code == "IO_ERROR"
     sftp.remove.assert_awaited_once_with(events.open.call_args.args[0])
     sftp.posix_rename.assert_not_called()
     sftp.rename.assert_not_called()
 
 
-async def test_no_posix_rename_uses_backup_fallback_and_cleans_backup(remote):
+async def test_no_posix_rename_reports_unsupported_and_cleans_temp(remote):
     project, _, _, sftp = remote
     mock_files(sftp)
     sftp.posix_rename.side_effect = asyncssh.SFTPOpUnsupported("unsupported")
-    result = await project.ssh_write_file("file", "new")
-    assert result["atomic_method"] == "rename_fallback"
-    assert sftp.rename.await_count == 2
-    backup_path = sftp.rename.call_args_list[0].args[1]
-    assert backup_path.startswith(f"{ROOT}/file.bak.")
-    sftp.remove.assert_awaited_once_with(backup_path)
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_write_file("file", "new")
+    assert error.value.error_code == "ATOMIC_UNSUPPORTED"
+    sftp.rename.assert_not_called()
+    sftp.remove.assert_awaited_once_with(sftp.posix_rename.call_args.args[0])
 
 
 async def test_write_rejects_destination_symlink(remote):
@@ -440,6 +596,75 @@ async def test_write_rejects_destination_symlink(remote):
     with pytest.raises(ValueError, match="regular file"):
         await project.ssh_write_file("link", "text")
     sftp.open.assert_not_called()
+
+
+async def test_create_only_conflicts_with_hash_and_an_existing_destination(remote):
+    project, connect, _, sftp = remote
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_write_file(
+            "file", "new", sha256(b"old").hexdigest(), create_only=True
+        )
+    assert error.value.error_code == "INVALID_ARGUMENT"
+    connect.assert_not_called()
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_write_file("file", "new", create_only=True)
+    assert error.value.error_code == "TARGET_EXISTS"
+    sftp.open.assert_not_called()
+
+
+async def test_create_only_maps_sftp_v3_link_race_and_cleans_temp(remote):
+    project, _, _, sftp = remote
+    events, _ = mock_files(sftp)
+    sftp.lstat.side_effect = [asyncssh.SFTPNoSuchFile("missing"), sftp.lstat.return_value]
+    sftp.link.side_effect = asyncssh.SFTPFailure("generic failure")
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_write_file("file", "new", create_only=True)
+    assert error.value.error_code == "TARGET_EXISTS"
+    sftp.remove.assert_awaited_once_with(events.open.call_args.args[0])
+
+
+async def test_create_only_falls_back_to_rename_when_hardlink_unsupported(remote):
+    project, _, _, sftp = remote
+    mock_files(sftp)
+    sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
+    sftp.link.side_effect = asyncssh.SFTPOpUnsupported("no hardlink")
+    result = await project.ssh_write_file("file", "new", create_only=True)
+    assert result["atomic_method"] == "rename"
+    sftp.rename.assert_awaited_once()
+    sftp.remove.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("failure", "code"),
+    [
+        (asyncssh.PermissionDenied("denied"), "AUTH_FAILED"),
+        (ConnectionRefusedError("refused"), "CONNECTION_FAILED"),
+        (FileNotFoundError("key"), "CONFIG_INVALID"),
+    ],
+)
+async def test_connection_errors_include_request_details(remote, failure, code):
+    project, connect, _, _ = remote
+    connect.side_effect = failure
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_exec("true")
+    assert error.value.error_code == code
+    assert error.value.details["request_id"]
+    assert error.value.details["target"] == "developer@example.com:22"
+    assert error.value.details["cwd"] == "."
+
+
+async def test_missing_path_and_missing_sha256_are_distinct(remote):
+    project, _, _, sftp = remote
+    sftp.isfile.return_value = False
+    sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_read_file("missing.txt")
+    assert error.value.error_code == "PATH_NOT_FOUND"
+    assert error.value.details["path"] == f"{ROOT}/missing.txt"
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_write_file("missing.txt", "", sha256(b"").hexdigest())
+    assert error.value.error_code == "SHA256_CONFLICT"
+    assert error.value.details["current_sha256"] is None
 
 
 async def test_stdio_lists_four_tools():
@@ -464,7 +689,12 @@ async def test_stdio_lists_four_tools():
             }
             result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
             assert result.isError
-            assert "relative POSIX path" in result.content[0].text
+            assert result.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
+            assert result.structuredContent == json.loads(result.content[0].text)
+            invalid = await session.call_tool("ssh_exec", {"timeout": [1]})
+            assert invalid.isError
+            assert invalid.structuredContent["error_code"] == "INVALID_ARGUMENT"
+            assert invalid.structuredContent["details"]["cwd"] == "."
 
 
 async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):
@@ -484,7 +714,9 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):
             return username == "developer" and key == client_key.convert_to_public()
 
     async def run(proc):
-        proc.stdout.write(proc.command)
+        proc.stderr.write("123\n")
+        assert await proc.stdin.readline() == "start\n"
+        proc.stdout.write(shlex.split(proc.command)[-1])
         proc.stderr.write("separate stderr")
         proc.exit(0)
 
@@ -512,8 +744,9 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):
         known_hosts.write_bytes(
             f"[127.0.0.1]:{port} ".encode() + wrong_key.export_public_key()
         )
-        with pytest.raises(asyncssh.HostKeyNotVerifiable):
+        with pytest.raises(GhosthandError) as error:
             await project.ssh_exec("true")
+        assert error.value.error_code == "HOST_KEY_FAILED"
 
         known_hosts.write_bytes(
             f"[127.0.0.1]:{port} ".encode() + host_key.export_public_key()
@@ -522,18 +755,97 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):
             result = await project.ssh_exec("true")
             assert (result["exit_code"], result["stdout"], result["stderr"]) == (
                 0,
-                "cd -P / || exit; true",
+                "true",
                 "separate stderr",
             )
             first = await project.ssh_write_file("sample.txt", "old\n")
             read = await project.ssh_read_file("sample.txt")
-            assert read == {
+            assert {k: read[k] for k in ("content", "total_lines", "sha256")} == {
                 "content": "old\n",
                 "total_lines": 1,
                 "sha256": first["sha256"],
             }
             await project.ssh_write_file("sample.txt", "new\n", first["sha256"])
             assert (project_dir / "sample.txt").read_bytes() == b"new\n"
+
+            other_project = SSHProject(project.settings)
+            try:
+                writes = await asyncio.gather(
+                    project.ssh_write_file("created.txt", "first", create_only=True),
+                    other_project.ssh_write_file("created.txt", "second", create_only=True),
+                    return_exceptions=True,
+                )
+                assert sum(isinstance(item, dict) for item in writes) == 1
+                assert (
+                    sum(
+                        isinstance(item, GhosthandError) and item.error_code == "TARGET_EXISTS"
+                        for item in writes
+                    )
+                    == 1
+                )
+                assert (project_dir / "created.txt").read_text() == (
+                    "first" if isinstance(writes[0], dict) else "second"
+                )
+                assert not list(project_dir.glob(".ssh-mcp-*.tmp"))
+            finally:
+                await other_project._close()
+
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=[str(PROJECT_DIR / "server.py")],
+                cwd=tmp_path,
+                env={
+                    "SSH_HOST": "127.0.0.1",
+                    "SSH_PORT": str(port),
+                    "SSH_USER": "developer",
+                    "SSH_TARGET_NAME": "loopback-test",
+                    "REMOTE_PROJECT_ROOT": "/",
+                    "SSH_KEY_PATH": str(private_key),
+                    "SSH_KNOWN_HOSTS": str(known_hosts),
+                },
+            )
+            async with stdio_client(params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    res = await session.call_tool("ssh_exec", {"command": "echo verified"})
+                    assert not res.isError
+                    payload = res.structuredContent
+                    assert "target=loopback-test" in res.content[0].text
+                    assert "echo verified" not in res.content[0].text
+                    assert payload["stdout"] == "echo verified"
+                    assert payload["target"] == "loopback-test"
+                    assert payload["cwd"] == "/"
+                    assert payload["request_id"]
+                    conflict = await session.call_tool(
+                        "ssh_write_file",
+                        {
+                            "rel_path": "sample.txt",
+                            "content": "third",
+                            "expected_sha256": first["sha256"],
+                        },
+                    )
+                    assert conflict.isError
+                    err = conflict.structuredContent
+                    assert err["error_code"] == "SHA256_CONFLICT"
+                    assert err["details"]["current_sha256"] == sha256(b"new\n").hexdigest()
+                    assert err["details"]["target"] == "loopback-test"
+                    assert err["details"]["path"] == "/sample.txt"
+
+            compat_params = StdioServerParameters(
+                command=sys.executable,
+                args=[str(PROJECT_DIR / "server.py")],
+                cwd=tmp_path,
+                env={
+                    **params.env,
+                    "SSH_MCP_COMPAT_FULL_CONTENT": "1",
+                },
+            )
+            async with stdio_client(compat_params) as (reader, writer):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    res = await session.call_tool("ssh_exec", {"command": "echo compat"})
+                    assert not res.isError
+                    assert res.structuredContent == json.loads(res.content[0].text)
         finally:
             await project._close()
 
@@ -588,8 +900,9 @@ async def test_lazy_settings_retry_and_cache(project_env, monkeypatch, remote):
     project = SSHProject()
     load_settings.assert_not_called()
 
-    with pytest.raises(ValueError, match="Missing required SSH configuration"):
+    with pytest.raises(GhosthandError, match="Missing required SSH configuration") as error:
         await project.ssh_exec("true")
+    assert error.value.error_code == "CONFIG_MISSING"
     connect.assert_not_called()
 
     (project_env / ".ghosthand.env").write_text(
@@ -623,9 +936,10 @@ async def test_stdio_defers_missing_settings_until_tool_call(project_env):
             for name, arguments in calls.items():
                 result = await session.call_tool(name, arguments)
                 assert result.isError
-                text = result.content[0].text
-                assert "Missing required SSH configuration" in text
-                assert ".ghosthand.env" in text
+                payload = result.structuredContent
+                assert payload["error_code"] == "CONFIG_MISSING"
+                assert "Missing required SSH configuration" in payload["message"]
+                assert ".ghosthand.env" in payload["message"]
 
 
 async def test_stdio_loads_project_dotenv_with_precedence(project_env):
@@ -652,4 +966,4 @@ async def test_stdio_loads_project_dotenv_with_precedence(project_env):
             assert len(tools.tools) == 4
             result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
             assert result.isError
-            assert "relative POSIX path" in result.content[0].text
+            assert result.structuredContent["error_code"] == "PATH_OUTSIDE_ROOT"
