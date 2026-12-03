@@ -20,8 +20,10 @@ htmlcov/
 # 本机环境变量与 MCP 客户端配置
 .env
 .env.*
+.ghosthand.env
 !.env.example
 !.env.*.example
+!.ghosthand.env.example
 /.mcp.json
 /.codex/config.toml
 .docs

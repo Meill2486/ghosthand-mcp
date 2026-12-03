@@ -1,6 +1,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from hashlib import sha256
+import os
 from pathlib import Path, PurePosixPath
 import shlex
 import sys
@@ -535,3 +536,120 @@ async def test_loopback_ssh_and_sftp_verify_host_key_and_replace(tmp_path):
             assert (project_dir / "sample.txt").read_bytes() == b"new\n"
         finally:
             await project._close()
+
+
+@pytest.fixture
+def project_env(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    for name in list(os.environ):
+        if name.startswith("SSH_") or name == "REMOTE_PROJECT_ROOT":
+            monkeypatch.delenv(name)
+    return tmp_path
+
+
+async def test_settings_merge_project_files_and_process_env(project_env, monkeypatch):
+    with pytest.raises(ValueError) as exc_info:
+        Settings.from_env()
+    message = str(exc_info.value)
+    assert "SSH_HOST" in message
+    assert "SSH_USER" in message
+    assert "REMOTE_PROJECT_ROOT" in message
+    assert ".ghosthand.env" in message
+
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_HOST=project.example\nSSH_USER=project-user\nSSH_PASSWORD=\nSSH_PORT=\n",
+        encoding="utf-8",
+    )
+    (project_env / ".env").write_text(
+        "SSH_HOST=fallback.example\nSSH_USER=fallback-user\nSSH_PASSWORD=fallback\n"
+        "REMOTE_PROJECT_ROOT=/fallback\nSSH_PORT=2222\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("SSH_HOST", "")
+    monkeypatch.setenv("SSH_USER", "process-user")
+
+    settings = Settings.from_env()
+    assert settings.host == "project.example"
+    assert settings.user == "process-user"
+    assert settings.root == PurePosixPath("/fallback")
+    assert settings.port == 22
+    assert settings.password is None
+    assert os.environ["SSH_HOST"] == ""
+    assert "REMOTE_PROJECT_ROOT" not in os.environ
+
+    monkeypatch.setenv("SSH_PORT", "2223")
+    assert Settings.from_env().port == 2223
+
+
+async def test_lazy_settings_retry_and_cache(project_env, monkeypatch, remote):
+    _, connect, _, _ = remote
+    load_settings = Mock(wraps=Settings.from_env)
+    monkeypatch.setattr(Settings, "from_env", load_settings)
+    project = SSHProject()
+    load_settings.assert_not_called()
+
+    with pytest.raises(ValueError, match="Missing required SSH configuration"):
+        await project.ssh_exec("true")
+    connect.assert_not_called()
+
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_HOST=project.example\nSSH_USER=developer\nREMOTE_PROJECT_ROOT=/srv/project\n",
+        encoding="utf-8",
+    )
+    await asyncio.gather(*(project.ssh_exec("true") for _ in range(4)))
+    assert load_settings.call_count == 2
+    connect.assert_awaited_once()
+
+
+async def test_stdio_defers_missing_settings_until_tool_call(project_env):
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(PROJECT_DIR / "server.py")],
+        cwd=project_env,
+        env={},
+    )
+    calls = {
+        "ssh_exec": {"command": "true"},
+        "ssh_search": {"pattern": "needle"},
+        "ssh_read_file": {"rel_path": "file.txt"},
+        "ssh_write_file": {"rel_path": "file.txt", "content": "text"},
+    }
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert {tool.name for tool in tools.tools} == set(calls)
+
+            for name, arguments in calls.items():
+                result = await session.call_tool(name, arguments)
+                assert result.isError
+                text = result.content[0].text
+                assert "Missing required SSH configuration" in text
+                assert ".ghosthand.env" in text
+
+
+async def test_stdio_loads_project_dotenv_with_precedence(project_env):
+    (project_env / ".env").write_text(
+        "SSH_HOST=from-dotenv.invalid\n"
+        "SSH_USER=dotenv-user\n"
+        f"REMOTE_PROJECT_ROOT={ROOT}\n",
+        encoding="utf-8",
+    )
+    (project_env / ".ghosthand.env").write_text(
+        "SSH_HOST=from-ghosthand.invalid\n",
+        encoding="utf-8",
+    )
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[str(PROJECT_DIR / "server.py")],
+        cwd=project_env,
+        env={"SSH_USER": "from-env"},
+    )
+    async with stdio_client(params) as (reader, writer):
+        async with ClientSession(reader, writer) as session:
+            await session.initialize()
+            tools = await session.list_tools()
+            assert len(tools.tools) == 4
+            result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
+            assert result.isError
+            assert "relative POSIX path" in result.content[0].text

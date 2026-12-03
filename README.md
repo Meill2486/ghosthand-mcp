@@ -53,9 +53,27 @@ py -m venv .venv
 | `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH keepalive 心跳间隔（秒） |
 | `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发 `exec` 通道数 |
 | `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 单流（stdout / stderr）最大输出字符数 |
-| `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 日志级别（输出至 `stderr`，不污染 `stdio`） |
+| `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 服务启动时从进程环境读取的日志级别（输出至 `stderr`，不污染 `stdio`） |
 
 > 提示：首次连接前，请先确认远端主机公钥已写入 `known_hosts`（例如 `ssh-keyscan -H <host> >> ~/.ssh/known_hosts`）。
+
+### 按项目动态配置（`.ghosthand.env` / `.env`）
+
+在 Orca、Codex 等支持以当前项目目录作为工作目录（`cwd`）拉起 MCP 服务的客户端中，只需全局配置一次 `ghosthand-mcp`，即可按不同本地项目目录动态读取配置：
+
+1. **延迟校验**：MCP 服务启动时不立即校验 SSH 配置，普通本地项目目录下也能正常完成 `initialize` 与 `list_tools`；仅在首次实际调用任意 `ssh_*` 工具时才读取并校验配置，成功后缓存在当前服务进程中。
+2. **配置优先级**：**非空进程环境变量 > `.ghosthand.env` > `.env`**（`.ghosthand.env` 中显式赋值为空的键会覆盖 `.env` 中的同名键；文件值按字面量读取，不做变量插值）。
+
+推荐在目标项目根目录创建 `.ghosthand.env`（避免与项目自身的 `.env` 冲突），也可直接复用 `.env`：
+
+```dotenv
+SSH_HOST=dev.example.com
+SSH_USER=developer
+REMOTE_PROJECT_ROOT=/srv/project
+SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
+```
+
+> 安全提示：`.ghosthand.env` 与 `.env` 可能包含主机地址、用户名、私钥路径或口令等凭据，请务必将它们加入目标项目的 `.gitignore`（本仓库已忽略这两个文件名）。
 
 ---
 

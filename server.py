@@ -10,6 +10,7 @@ import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
 from stat import S_IMODE
@@ -19,13 +20,9 @@ from uuid import uuid4
 
 import asyncssh
 from asyncssh.constants import FILEXFER_TYPE_DIRECTORY, FILEXFER_TYPE_REGULAR
+from dotenv import dotenv_values
 from mcp.server.fastmcp import FastMCP
 
-logging.basicConfig(
-    level=os.environ.get("SSH_MCP_LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    stream=sys.stderr,
-)
 logger = logging.getLogger("ghosthand-mcp")
 
 T = TypeVar("T")
@@ -42,7 +39,7 @@ _RECONNECT_ERRORS = (
 
 @dataclass(frozen=True)
 class Settings:
-    """Configuration loaded from environment variables."""
+    """Configuration loaded from process environment and project dotenv files."""
 
     host: str
     user: str
@@ -57,36 +54,63 @@ class Settings:
     output_limit: int = OUTPUT_LIMIT
 
     @classmethod
-    def from_env(cls) -> Settings:
+    def from_env(cls, cwd: Path | None = None) -> Settings:
+        base_dir = cwd or Path.cwd()
+        project_values: dict[str, str] = {}
+        for filename in (".ghosthand.env", ".env"):
+            env_path = base_dir / filename
+            if env_path.is_file():
+                for name, value in dotenv_values(
+                    env_path, encoding="utf-8", interpolate=False
+                ).items():
+                    if value is not None:
+                        project_values.setdefault(name, value)
+
+        def get(name: str, default: str = "") -> str:
+            return os.environ.get(name) or project_values.get(name, default)
+
         host, user, root = (
-            os.environ.get(name, "").strip()
+            get(name).strip()
             for name in ("SSH_HOST", "SSH_USER", "REMOTE_PROJECT_ROOT")
         )
-        if not host or not user or not root or not root.startswith("/") or "\0" in root:
+        missing = [
+            name
+            for name, value in (
+                ("SSH_HOST", host),
+                ("SSH_USER", user),
+                ("REMOTE_PROJECT_ROOT", root),
+            )
+            if not value
+        ]
+        if missing:
             raise ValueError(
-                "Set SSH_HOST, SSH_USER and an absolute REMOTE_PROJECT_ROOT"
+                f"Missing required SSH configuration: {', '.join(missing)}. "
+                "Set them via environment variables or .ghosthand.env / .env "
+                "in the current project directory"
+            )
+        if not root.startswith("/") or "\0" in root:
+            raise ValueError(
+                "REMOTE_PROJECT_ROOT must be an absolute POSIX path (e.g. /srv/project)"
             )
 
-        port = int(os.environ.get("SSH_PORT", "22"))
+        port = int(get("SSH_PORT") or "22")
         if not 1 <= port <= 65535:
             raise ValueError("SSH_PORT must be between 1 and 65535")
 
-        keepalive_interval = int(os.environ.get("SSH_KEEPALIVE_INTERVAL", "30"))
+        keepalive_interval = int(get("SSH_KEEPALIVE_INTERVAL") or "30")
         if keepalive_interval < 0:
             raise ValueError("SSH_KEEPALIVE_INTERVAL must be >= 0")
 
-        max_concurrent_exec = int(os.environ.get("SSH_MAX_CONCURRENT_EXEC", "4"))
+        max_concurrent_exec = int(get("SSH_MAX_CONCURRENT_EXEC") or "4")
         if max_concurrent_exec < 1:
             raise ValueError("SSH_MAX_CONCURRENT_EXEC must be >= 1")
 
-        output_limit = int(os.environ.get("SSH_MAX_OUTPUT_CHARS", str(OUTPUT_LIMIT)))
+        output_limit = int(get("SSH_MAX_OUTPUT_CHARS") or str(OUTPUT_LIMIT))
         if output_limit < 100:
             raise ValueError("SSH_MAX_OUTPUT_CHARS must be >= 100")
 
-        known_hosts = (
-            os.environ.get("SSH_KNOWN_HOSTS", "").strip() or "~/.ssh/known_hosts"
-        )
-        key = os.environ.get("SSH_KEY_PATH", "").strip()
+        known_hosts = get("SSH_KNOWN_HOSTS").strip() or "~/.ssh/known_hosts"
+        key = get("SSH_KEY_PATH").strip()
 
         return cls(
             host=host,
@@ -95,8 +119,8 @@ class Settings:
             known_hosts=str(Path(known_hosts).expanduser()),
             port=port,
             key=str(Path(key).expanduser()) if key else None,
-            key_passphrase=os.environ.get("SSH_KEY_PASSPHRASE") or None,
-            password=os.environ.get("SSH_PASSWORD") or None,
+            key_passphrase=get("SSH_KEY_PASSPHRASE") or None,
+            password=get("SSH_PASSWORD") or None,
             keepalive_interval=keepalive_interval,
             max_concurrent_exec=max_concurrent_exec,
             output_limit=output_limit,
@@ -106,14 +130,22 @@ class Settings:
 class SSHProject:
     """Single multiplexed AsyncSSH connection + persistent SFTP channel scoped to REMOTE_PROJECT_ROOT."""
 
-    def __init__(self, settings: Settings):
-        self.settings = settings
+    def __init__(self, settings: Settings | None = None):
+        if settings is not None:
+            self.settings = settings
         self._connection_lock = asyncio.Lock()
-        self._exec_slots = asyncio.Semaphore(settings.max_concurrent_exec)
         self._write_lock = asyncio.Lock()
         self._connection: asyncssh.SSHClientConnection | None = None
         self._sftp: asyncssh.SFTPClient | None = None
         self._root: PurePosixPath | None = None
+
+    @cached_property
+    def settings(self) -> Settings:
+        return Settings.from_env()
+
+    @cached_property
+    def _exec_slots(self) -> asyncio.Semaphore:
+        return asyncio.Semaphore(self.settings.max_concurrent_exec)
 
     async def _close(self) -> None:
         sftp, connection = self._sftp, self._connection
@@ -492,24 +524,31 @@ class SSHProject:
         }
 
 
-def create_server(project: SSHProject) -> FastMCP:
+def create_server(project: SSHProject | None = None) -> FastMCP:
+    target = project if project is not None else SSHProject()
+
     @asynccontextmanager
     async def lifespan(_server: FastMCP):
         try:
             yield
         finally:
-            await project._close()
+            await target._close()
 
     server = FastMCP("ghosthand-mcp", lifespan=lifespan)
     for tool in (
-        project.ssh_exec,
-        project.ssh_search,
-        project.ssh_read_file,
-        project.ssh_write_file,
+        target.ssh_exec,
+        target.ssh_search,
+        target.ssh_read_file,
+        target.ssh_write_file,
     ):
         server.add_tool(tool)
     return server
 
 
 if __name__ == "__main__":
-    create_server(SSHProject(Settings.from_env())).run(transport="stdio")
+    logging.basicConfig(
+        level=(os.environ.get("SSH_MCP_LOG_LEVEL") or "INFO").upper(),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        stream=sys.stderr,
+    )
+    create_server().run(transport="stdio")
