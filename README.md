@@ -15,9 +15,9 @@
 Local AI Client (Codex / Claude / Cursor / Antigravity)
    │  stdio (JSON-RPC)
    ▼
-server.py (FastMCP + SSHProject)
+server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
    │  Single AsyncSSH Encrypted Connection (keepalive=30s)
-   ├──► Persistent SFTP Channel  ──► ssh_read_file / ssh_write_file (SHA-256 + atomic rename)
+   ├──► Persistent SFTP Channel  ──► ssh_ls / ssh_read_file / ssh_write_file (SHA-256 + atomic rename)
    └──► Semaphore(4) Exec Pool   ──► ssh_exec / ssh_search (rg -> git grep)
    ▼
 Remote Linux sshd (exec as SSH_USER)
@@ -54,7 +54,7 @@ py -m venv .venv
 | `SSH_PASSWORD` | 否 | - | 仅用于 SSH 登录认证，不会传给远端 sudo |
 | `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH keepalive 心跳间隔（秒） |
 | `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发 `exec` 通道数 |
-| `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 每个输出流（stdout / stderr）与 `ssh_read_file` 返回正文各自的字符数上限 |
+| `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 各输出流预览和 `ssh_read_file` 正文的字符数上限。`ssh_output` 每页还受 8,000 字符限制 |
 | `SSH_TARGET_NAME` | 否 | `user@host:port` | 回显在响应与错误详情中的目标别名 |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `false` | 设为 `true`/`1` 时在 `content` 文本中也保留完整 JSON（默认 `content` 仅给简短摘要，`structuredContent` 保留完整结果） |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 服务日志写入 `stderr`。默认隐藏 AsyncSSH 命令详情。启用 `DEBUG` 会记录完整命令及搜索词 |
@@ -94,25 +94,32 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 
 ---
 
-## 默认暴露的 4 个 MCP 工具
+## 默认暴露的 6 个 MCP 工具
 
 1. **`ssh_exec(command, cwd=".", timeout=30)`**
    - `cwd` 必须解析到 `REMOTE_PROJECT_ROOT` 内，只决定 shell 的起始目录。命令能访问哪些路径由远端账号权限决定。命令通过独立进程组（`setsid`）非交互执行。超时后经同一 SSH 长连接向原进程组发送 `TERM`，必要时发送 `KILL`，并检查组内是否仍有活动进程。
    - MCP 客户端取消调用时，服务通过同一 SSH 连接尝试终止已启动的进程组。连接中断或终止通道不可用时，远端进程可能继续运行。
    - 返回 `exit_code`、`stdout`、`stderr`、`stdout_truncated`、`stderr_truncated`、`duration_ms`、`timed_out` 和 `process_state`（`exited` / `terminated` / `still_running` / `unknown`）。超时响应附带 `error_code: "TIMEOUT"` 及已捕获的 `stdout`/`stderr`。
-   - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数。
-2. **`ssh_search(pattern, sub_path=".", max_results=50, include_hidden=False)`**
+   - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数，并返回 `output_id`。预览与分页共用脱敏后的输出，识别带标准 `BEGIN … PRIVATE KEY` 或 `BEGIN PGP PRIVATE KEY BLOCK` 标记的私钥内容。
+2. **`ssh_output(output_id, stream="stdout", offset=0, length=8000)`**
+   - 按输出流读取 `ssh_exec` 的缓存。`offset` 从 0 开始，单位为脱敏后的字符。每页返回 `content`、`next_offset`、`cached_chars` 和 `total_chars`。用 `next_offset` 继续取回，为 `null` 时表示缓存已读完。
+   - 每个流缓存前 200,000 字符。`cached_chars` 小于 `total_chars` 时，超出部分不可分页取回，原命令预览仍保留尾部。服务进程内最多保留最近 8 次有截断的命令结果，重启后 ID 失效。
+3. **`ssh_search(pattern, sub_path=".", max_results=50, include_hidden=False)`**
    - 按字面量搜索。优先使用 `rg`，缺少时使用 `git grep`。默认跳过隐藏文件和目录，并遵循 `.gitignore` 规则；`include_hidden=True` 允许搜索隐藏文件与目录（仍遵循忽略规则）。无匹配时返回 `exit_code=1` 和空的 `matches`。
    - `matches` 为结构化对象列表 `[{"path", "line", "text"}]`，其中 `path` 为相对于 `REMOTE_PROJECT_ROOT` 的 POSIX 路径（文件名含冒号也能准确解析），可直接传给 `ssh_read_file`。
-3. **`ssh_read_file(rel_path, start_line=1, end_line=200)`**
+4. **`ssh_ls(rel_path=".", max_entries=100)`**
+   - 通过 SFTP 列出目录的直接子项，包含隐藏项。每项包含项目相对 `path`、`type`（`file`、`directory`、`symlink` 或 `other`）和服务端提供的 `size`（字节数或 `null`）。符号链接条目按链接报告。
+   - `max_entries` 允许 1–500，超过上限时返回 `truncated=true`。普通文件的 `path` 可传给 `ssh_read_file`。
+   - `skipped_entries` 统计扫描过程中遇到的无法作为项目路径使用的条目，例如非 UTF-8 文件名或含反斜杠的文件名。该计数独立于 `truncated`。
+5. **`ssh_read_file(rel_path, start_line=1, end_line=200)`**
    - 校验路径后，通过 SFTP 分块扫描全文件，返回原始字节的 `sha256`、全文件行数 `total_lines` 和从 1 开始的闭区间内的正文 `content`。保留 LF、CRLF、CR，非法 UTF-8 以替换字符显示。
    - 正文超过 `SSH_MAX_OUTPUT_CHARS` 时仅返回解码后的前缀，并设 `content_truncated=true`。换行符计入上限，因此正文可能在行中或 CRLF 之间结束。恰好达到上限或所选范围为空时，该字段为 `false`。
-4. **`ssh_write_file(rel_path, content, expected_sha256=None, create_only=False)`**
+6. **`ssh_write_file(rel_path, content, expected_sha256=None, create_only=False)`**
    - 写入前可选比对 `expected_sha256` 防止并发覆盖（服务内串行化写入校验）。
    - `create_only=True` 仅在目标不存在时创建（与 `expected_sha256` 互斥），优先通过 SFTP 硬链接原子发布（不支持时回退 `rename`），并发创建同一路径仅一个请求成功。
    - 自动按需创建项目内缺失的父目录，先写入同目录 `0o600` 临时文件并尽量保留原文件权限，再原子替换目标文件。
 
-四个工具均回显 `request_id`、`target` 以及解析后的 `cwd` / `path`；默认在 `structuredContent` 返回完整结构化结果、在 `content` 返回简短摘要（设 `SSH_MCP_COMPAT_FULL_CONTENT=1` 可在 `content` 保留完整 JSON）。
+工具均回显 `request_id` 和 `target`，并按工具回显解析后的 `cwd`、`path` 或 `output_id`。默认在 `structuredContent` 返回完整结构化结果、在 `content` 返回简短摘要（设 `SSH_MCP_COMPAT_FULL_CONTENT=1` 可在 `content` 保留完整 JSON）。
 
 错误返回结构化字段 `error_code`、`message` 和 `details`：
 
@@ -121,6 +128,7 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 | `INVALID_ARGUMENT` | 参数格式、取值或组合无效 |
 | `PATH_OUTSIDE_ROOT` | 路径超出项目根目录 |
 | `PATH_NOT_FOUND` | 所需文件或目录不存在 |
+| `OUTPUT_NOT_FOUND` | 输出 ID 无效或缓存已淘汰 |
 | `CONFIG_MISSING` / `CONFIG_INVALID` | SSH 配置缺失或无效 |
 | `CONNECTION_FAILED` / `AUTH_FAILED` / `HOST_KEY_FAILED` | SSH 连接、认证或主机密钥校验失败 |
 | `SHA256_CONFLICT` | 文件已变化或不存在，`details.current_sha256` 为当前哈希（不存在时为 `null`） |
@@ -240,7 +248,7 @@ REMOTE_PROJECT_ROOT = "/srv/project"
 ## 本地校验与测试
 
 ```powershell
-.\.venv\Scripts\python.exe -m compileall -q server.py tests
+.\.venv\Scripts\python.exe -m compileall -q server.py ghosthand tests
 .\.venv\Scripts\python.exe -c "import asyncssh, server; from mcp.server.fastmcp import FastMCP"
 .\.venv\Scripts\python.exe -m pytest -q
 ```

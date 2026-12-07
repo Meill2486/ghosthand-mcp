@@ -20,8 +20,8 @@ dependencies = [
 Repository = "https://github.com/Meill2486/ghosthand-mcp"
 
 [tool.setuptools]
-py-modules = ["server", "tool_guidance"]
-packages = ["ghosthand_sudo"]
+py-modules = ["server"]
+packages = ["ghosthand"]
 
 [project.optional-dependencies]
 dev = [

@@ -5,6 +5,8 @@ import os
 import sys
 
 TIMEOUT_SECONDS = 120
+# Python uses exit code 1 for uncaught exceptions.
+CANCELLED_EXIT_CODE = 4
 
 
 def valid_password(value: bytes) -> bool:
@@ -21,17 +23,25 @@ def main() -> int:
     user32 = ctypes.windll.user32
     user32.GetProcessWindowStation.restype = ctypes.c_void_p
     flags = (ctypes.c_uint32 * 3)()
-    if not user32.GetUserObjectInformationW(
-        ctypes.c_void_p(user32.GetProcessWindowStation()), 1, flags,
-        ctypes.sizeof(flags), None,
-    ) or not flags[2] & 1:
+    if (
+        not user32.GetUserObjectInformationW(
+            ctypes.c_void_p(user32.GetProcessWindowStation()),
+            1,
+            flags,
+            ctypes.sizeof(flags),
+            None,
+        )
+        or not flags[2] & 1
+    ):
         return 2
 
     review = sys.stdin.buffer.read().decode("ascii")
     root = tk.Tk(useTk=False)
     root.loadtk()
     root.title("Ghosthand — approve one remote root command")
-    ttk.Label(root, text="Review this request before authorizing execution as root.").pack()
+    ttk.Label(
+        root, text="Review this request before authorizing execution as root."
+    ).pack()
     details = scrolledtext.ScrolledText(root, width=85, height=15, wrap="char")
     details.pack(fill="both", expand=True)
     details.insert("1.0", review)
@@ -41,7 +51,7 @@ def main() -> int:
     password.pack(fill="x")
     notice = ttk.Label(root)
     notice.pack()
-    result = 1
+    result = CANCELLED_EXIT_CODE
 
     def approve():
         nonlocal result
@@ -69,7 +79,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    try:
-        sys.exit(main())
-    except Exception:
-        sys.exit(2)
+    sys.exit(main())
