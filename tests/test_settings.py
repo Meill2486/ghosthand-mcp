@@ -1,4 +1,6 @@
+# pyright: standard
 import asyncio
+import json
 import os
 from pathlib import PurePosixPath
 from unittest.mock import Mock
@@ -8,6 +10,35 @@ import pytest
 from ghosthand.errors import GhosthandError
 from ghosthand.project import SSHProject
 from ghosthand.settings import Settings
+
+
+def test_command_blacklist_precedence(project_env, monkeypatch):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    assert Settings.from_env().command_blacklist == ()
+    (project_env / ".env").write_text("""SSH_COMMAND_BLACKLIST='["a{2,4}"]'""")
+    (rule,) = Settings.from_env().command_blacklist
+    assert rule.search("prefix aaa")
+    (project_env / ".ghosthand.env").write_text("SSH_COMMAND_BLACKLIST=")
+    assert Settings.from_env().command_blacklist == ()
+    monkeypatch.setenv("SSH_COMMAND_BLACKLIST", '["process"]')
+    assert Settings.from_env().command_blacklist[0].pattern == "process"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    ["private[", '"private"', '["private",0]', '["private",""]', '["(?P<private>"]'],
+)
+def test_invalid_command_blacklist(project_env, monkeypatch, raw):
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_COMMAND_BLACKLIST", raw)
+    with pytest.raises(GhosthandError) as error:
+        Settings.from_env()
+    assert error.value.error_code == "CONFIG_INVALID"
+    assert "private" not in json.dumps(error.value.payload())
 
 
 async def test_settings_merge_project_files_and_process_env(project_env, monkeypatch):

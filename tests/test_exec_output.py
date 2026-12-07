@@ -1,3 +1,4 @@
+# pyright: standard
 import pytest
 
 from ghosthand.errors import GhosthandError
@@ -31,6 +32,50 @@ def test_credential_across_single_character_reads(prefix):
     )
 
 
+@pytest.mark.parametrize("width", [1, 7, 8192])
+def test_empty_credential_prompts_and_late_value(width: int):
+    spaces = " \t" * 90
+    prompts = "fake Password:\r\nBearer " + spaces + "\n"
+    raw = prompts + "SECRET=" + spaces + "value\nPassword:" + spaces
+    expected = prompts + "SECRET=" + spaces + "[REDACTED]\nPassword:" + spaces
+    stream = PagedOutputBuffer(2000)
+    for start in range(0, len(raw), width):
+        stream.append(raw[start : start + width])
+    stream.append("", final=True)
+    assert stream.display() == stream.capture.getvalue() == expected
+
+
+@pytest.mark.parametrize("width", [1, 7, 8192])
+def test_terminal_redraws_and_credentials(width: int):
+    raw = (
+        "历史\r\n进度 10%\r\x1b[2K进度 100%\r\n"
+        "pass\x1b[31mwo\x1b(Brd=synthetic\x1b[0m\n"
+        "Bea\x1b]8;;url\x1b\\rer token\n"
+        "-----BEGIN OPEN\x1b[0mSSH PRIVATE KEY-----\rframe\nsecret\n"
+        "-----END OPENSSH PRIVATE KEY-----\n旧\r完成\r"
+    )
+    expected = (
+        "历史\r\n进度 100%\r\npassword=[REDACTED]\nBearer [REDACTED]\n"
+        "[REDACTED PRIVATE KEY]\n完成"
+    )
+    stream = PagedOutputBuffer(1000)
+    for start in range(0, len(raw), width):
+        stream.append(raw[start : start + width])
+    stream.append("", final=True)
+    assert stream.display() == stream.capture.getvalue() == expected
+    assert stream.total == len(expected)
+
+
+def test_redraw_after_oversized_frame_keeps_streamed_text():
+    stream = PagedOutputBuffer(1000)
+    frame = "甲" * 65_537
+    for start in range(0, len(frame), 8192):
+        stream.append(frame[start : start + 8192])
+    stream.append("\rold\r完成", final=True)
+    assert stream.capture.getvalue() == frame + "\n完成"
+    assert stream.display().endswith("甲\n完成")
+
+
 async def test_exec_output_pages_redacted_streams_and_evicts_old_entries(
     remote, process
 ):
@@ -41,7 +86,7 @@ async def test_exec_output_pages_redacted_streams_and_evicts_old_entries(
     suffix = "乙" * 205_000 + ":tail"
     running = process()
     running.stdout.read.side_effect = [
-        prefix + begin[:18],
+        "old frame\r" + prefix + begin[:18],
         begin[18:] + "synthetic-secret",
         end[:10],
         end[10:] + " GITHUB_TOKEN=synthetic-token\n" + suffix,

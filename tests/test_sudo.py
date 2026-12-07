@@ -212,7 +212,7 @@ async def test_sudo_interrupted_after_release(remote, monkeypatch, failure, proc
         "ghosthand.sudo._approve_sudo", AsyncMock(return_value=b"synthetic")
     )
     released = asyncio.Event()
-    proc = process("partial Bearer synthetic")
+    proc = process("working\rpartial Bea\x1b[0mrer synthetic\r")
 
     async def open_process(command, **_):
         marker = shlex.split(command)[-3]

@@ -16,7 +16,7 @@ import anyio
 
 from . import sudo_prompt
 from .errors import RECONNECT_ERRORS, GhosthandError
-from .exec_output import RedactedOutputBuffer, collect_streams
+from .exec_output import TerminalOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
 from .remote_files import relative_path, resolve_path
 
@@ -147,8 +147,8 @@ async def execute(
                 *argv,
             ]
         )
-        stdout = RedactedOutputBuffer(project.settings.output_limit)
-        stderr = RedactedOutputBuffer(project.settings.output_limit)
+        stdout = TerminalOutputBuffer(project.settings.output_limit)
+        stderr = TerminalOutputBuffer(project.settings.output_limit)
         process = None
 
         async def run():

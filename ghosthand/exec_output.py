@@ -10,6 +10,7 @@ from .errors import GhosthandError
 
 _OUTPUT_CAPTURE_CHARS = 200_000
 _OUTPUT_CACHE_SIZE = 8
+_FRAME_LIMIT = 64 * 1024
 OUTPUT_PAGE_CHARS = 8_000
 _PRIVATE_KEY_BEGIN = re.compile(
     r"-----BEGIN ([A-Z0-9 -]{0,64}PRIVATE KEY(?: BLOCK)?)-----"
@@ -58,38 +59,82 @@ class RedactedOutputBuffer(OutputBuffer):
         super().__init__(limit)
         self._pending = ""
         self._key_end = ""
-        self._context = "\n"
+        self._context: str | None = "\n"
         self._hide_line = False
+        self._escape: str = ""
+
+    def _plain_text(self, chunk: str) -> str:
+        if not self._escape and not re.search(r"[\x1b\x07\x08\x9b\x9d]", chunk):
+            return chunk
+        visible: list[str] = []
+        for char in chunk:
+            if char in "\r\n":
+                self._escape = ""
+            elif self._escape in ("osc", "osc-esc"):
+                if char in "\a\x9c" or (self._escape == "osc-esc" and char == "\\"):
+                    self._escape = ""
+                else:
+                    self._escape = "osc-esc" if char == "\x1b" else "osc"
+                continue
+            elif char == "\x1b":
+                self._escape = "esc"
+                continue
+            elif char == "\x9b" or (self._escape == "esc" and char == "["):
+                self._escape = "csi"
+                continue
+            elif char == "\x9d" or (self._escape == "esc" and char == "]"):
+                self._escape = "osc"
+                continue
+            elif self._escape in ("esc", "intermediate") and " " <= char <= "~":
+                self._escape = "intermediate" if char <= "/" else ""
+                continue
+            elif self._escape == "csi" and " " <= char <= "~":
+                if char >= "@":
+                    self._escape = ""
+                continue
+            else:
+                self._escape = ""
+                if char in "\a\b":
+                    continue
+            visible.append(char)
+        return "".join(visible)
 
     def _append_visible(self, text: str) -> None:
         super().append(text)
 
     def _filter_credentials(self, text: str) -> None:
-        visible = []
+        visible: list[str] = []
         for part in re.finditer(r"[^\r\n]+|[\r\n]+", text):
             segment = part[0]
             if segment[0] in "\r\n":
                 visible.append(segment)
                 self._context = "\n"
                 self._hide_line = False
-            elif not self._hide_line:
+                continue
+            if self._hide_line:
+                continue
+            if self._context is not None:
                 data = self._context + segment
                 match = _CREDENTIAL_PREFIX.search(data)
-                if match:
-                    visible.extend(
-                        (segment[: match.end() - len(self._context)], "[REDACTED]")
-                    )
-                    self._hide_line = True
-                    self._context = ""
-                else:
+                if match is None:
                     visible.append(segment)
                     # Keep a full field name and its boundary, even across runs of spaces.
                     compact = re.sub(r"[ \t]+", " ", data)
                     self._context = compact[-32:]
+                    continue
+                prefix_end = match.end() - len(self._context)
+                visible.append(segment[:prefix_end])
+                segment = segment[prefix_end:]
+                self._context = None  # The prefix is complete; wait for a value.
+            value = segment.lstrip()
+            visible.append(segment[: len(segment) - len(value)])
+            if value:
+                visible.append("[REDACTED]")
+                self._hide_line = True
         self._append_visible("".join(visible))
 
     def append(self, chunk: str, *, final: bool = False) -> None:
-        data = self._pending + chunk
+        data = self._pending + self._plain_text(chunk)
         start = 0
         while start < len(data):
             if self._key_end:
@@ -115,13 +160,62 @@ class RedactedOutputBuffer(OutputBuffer):
         self._pending = data[end:]
 
 
-class PagedOutputBuffer(RedactedOutputBuffer):
+class TerminalOutputBuffer(RedactedOutputBuffer):
+    """Collapse CR redraws after redaction so discarded frames cannot hide a key header."""
+
+    def __init__(self, limit: int):
+        super().__init__(limit)
+        self._frame: io.StringIO = io.StringIO()
+        self._cr: bool = False
+        self._streaming: bool = False
+
+    def _emit(self, text: str) -> None:
+        super()._append_visible(text)
+
+    def _append_visible(self, text: str) -> None:
+        committed: list[str] = []
+        for match in re.finditer(r"[^\r\n]+|[\r\n]", text):
+            part = match[0]
+            if part == "\n":
+                committed.extend((self._frame.getvalue(), "\r\n" if self._cr else "\n"))
+                self._frame = io.StringIO()
+                self._streaming = self._cr = False
+            elif part == "\r":
+                self._cr = True
+            else:
+                if self._cr:
+                    if self._streaming:
+                        committed.append("\n")
+                    self._frame = io.StringIO()
+                    self._streaming = self._cr = False
+                # shortcut: stream oversized frames intact, increase the bound for larger redraws.
+                if (
+                    not self._streaming
+                    and self._frame.tell() + len(part) > _FRAME_LIMIT
+                ):
+                    committed.append(self._frame.getvalue())
+                    self._frame = io.StringIO()
+                    self._streaming = True
+                if self._streaming:
+                    committed.append(part)
+                else:
+                    self._frame.write(part)
+        self._emit("".join(committed))
+
+    def append(self, chunk: str, *, final: bool = False) -> None:
+        super().append(chunk, final=final)
+        if final:
+            self._emit(self._frame.getvalue())
+            self._frame = io.StringIO()
+
+
+class PagedOutputBuffer(TerminalOutputBuffer):
     def __init__(self, limit: int):
         super().__init__(limit)
         self.capture = io.StringIO()
 
-    def _append_visible(self, text: str) -> None:
-        super()._append_visible(text)
+    def _emit(self, text: str) -> None:
+        super()._emit(text)
         remaining = _OUTPUT_CAPTURE_CHARS - self.capture.tell()
         self.capture.write(text[:remaining])
 

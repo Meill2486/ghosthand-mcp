@@ -35,6 +35,8 @@ async def test_connection_reused_and_reconnected(remote):
         known_hosts="verified_hosts",
         client_keys=(),
         config=None,
+        gss_kex=False,
+        x509_trusted_certs=None,
         agent_forwarding=False,
         x11_forwarding=False,
         keepalive_interval=30,

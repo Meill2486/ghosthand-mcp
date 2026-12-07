@@ -44,8 +44,9 @@ py -m venv .venv
 
 | 变量名 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `SSH_HOST` | 是 | - | 远端 Linux 主机名或 IP |
-| `SSH_USER` | 是 | - | 远端 SSH 登录用户名 |
+| `SSH_HOST` | 二选一 | - | 直接连接的主机名或 IP |
+| `SSH_HOST_ALIAS` | 二选一 | - | 从本机 `~/.ssh/config` 解析的目标别名，与 `SSH_HOST` 互斥 |
+| `SSH_USER` | 直连时必填 | 别名模式使用配置中的 User，缺省为本机用户名 | 目标登录用户名 |
 | `REMOTE_PROJECT_ROOT` | 是 | - | 远端项目根目录（必须为 POSIX 绝对路径，如 `/srv/project`） |
 | `SSH_PORT` | 否 | `22` | SSH 端口（1-65535） |
 | `SSH_KNOWN_HOSTS` | 否 | `~/.ssh/known_hosts` | OpenSSH 格式已知主机公钥文件（严格校验，自定义端口使用 `[host]:port`） |
@@ -54,11 +55,35 @@ py -m venv .venv
 | `SSH_PASSWORD` | 否 | - | 仅用于 SSH 登录认证，不会传给远端 sudo |
 | `SSH_KEEPALIVE_INTERVAL` | 否 | `30` | SSH keepalive 心跳间隔（秒） |
 | `SSH_MAX_CONCURRENT_EXEC` | 否 | `4` | 最大并发 `exec` 通道数 |
+| `SSH_COMMAND_BLACKLIST` | 否 | 空 | Python 正则表达式的 JSON 字符串数组，用于拦截容易误执行的命令 |
 | `SSH_MAX_OUTPUT_CHARS` | 否 | `20000` | `ssh_exec` 各输出流预览和 `ssh_read_file` 正文的字符数上限。`ssh_output` 每页还受 8,000 字符限制 |
 | `SSH_TARGET_NAME` | 否 | `user@host:port` | 回显在响应与错误详情中的目标别名 |
 | `SSH_MCP_COMPAT_FULL_CONTENT` | 否 | `false` | 设为 `true`/`1` 时在 `content` 文本中也保留完整 JSON（默认 `content` 仅给简短摘要，`structuredContent` 保留完整结果） |
 | `SSH_MCP_LOG_LEVEL` | 否 | `INFO` | 服务日志写入 `stderr`。默认隐藏 AsyncSSH 命令详情。启用 `DEBUG` 会记录完整命令及搜索词 |
 | `SSH_MCP_ENABLE_SUDO` | 否 | 关闭 | 在可信 MCP 客户端的服务进程环境设为 `1` 并重启，才会注册 `ssh_sudo_exec`。项目 dotenv 无法启用它 |
+
+### 通过 SSH 别名和跳板连接
+
+将项目中的 `SSH_HOST` 替换为 `SSH_HOST_ALIAS=app`，并按需移除直连时设置的 `SSH_USER`、`SSH_PORT`、`SSH_KEY_PATH`。这三个变量显式设置时只覆盖目标。跳板分别使用自己的登录用户和 IdentityFile，目标密码和私钥口令只交给目标连接。以下为本机 `~/.ssh/config` 示例。
+
+```sshconfig
+Host app
+    HostName app.internal
+    User developer
+    ProxyJump edge,relay
+Host edge
+    HostName edge.example.com
+    User gateway
+    IdentityFile ~/.ssh/edge_key
+Host relay
+    HostName relay.internal
+    Port 2222
+    IdentityFile ~/.ssh/relay_key
+```
+
+别名模式读取受信任的本机配置及其 `Include` 文件，请确保这些文件仅由可信用户维护。支持 `Host`、`HostName`、`Port`、`User`、`IdentityFile` 和目标上的逗号分隔 `ProxyJump`，每一项可写成 `[user@]alias[:port]`。请在目标上列全跳板。解析遇到 `Match`、生效的 `ProxyCommand` 或跳板自己的跳转链会报配置错误。其余指令忽略。修改别名配置后重启 MCP 服务。
+
+为每个跳板和目标的实际 HostName 分别核验公钥并加入同一个 `SSH_KNOWN_HOSTS` 文件，非 22 端口使用 `[host]:port`。连接禁用 agent 和 X11 转发。OpenSSH 配置中的校验和转发设置不会改变此行为。响应默认显示解析后的目标，设置 `SSH_TARGET_NAME` 会覆盖该标签。sudo 审批始终显示实际连接使用的主机、端口和用户。
 
 首次连接时，可在 Windows PowerShell 5.1 中扫描主机公钥并查看指纹（主机和端口请按实际配置替换）：
 
@@ -90,20 +115,29 @@ REMOTE_PROJECT_ROOT=/srv/project
 SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 ```
 
+如需防止误操作，可在可信的本机进程环境或项目 dotenv 中配置规则。例如，在 `.ghosthand.env` 加入以下一行可提醒操作者避免重启或关机。
+
+```dotenv
+SSH_COMMAND_BLACKLIST='["reboot", "poweroff"]'
+```
+
+仅 `ssh_exec` 和 `ssh_job_start` 检查用户传入的原始命令文本。任一正则匹配其中一段文本，工具就会在打开 SSH 会话前返回 `COMMAND_BLOCKED`。未配置、有效值为空或为 `[]` 时，所有命令照常处理。`ssh_sudo_exec` 仍由人工逐次确认，内部搜索、文件操作、后台任务查询与终止均不检查命令文本。此检查只用于提醒和防误操作，远端账号的权限仍决定 shell 能执行哪些操作。
+
 > 安全提示：`.ghosthand.env` 与 `.env` 可能包含主机地址、用户名、私钥路径或口令等凭据，请务必将它们加入目标项目的 `.gitignore`（本仓库已忽略这两个文件名）。
 
 ---
 
-## 默认暴露的 7 个 MCP 工具
+## 默认暴露的 10 个 MCP 工具
 
 1. **`ssh_exec(command, cwd=".", timeout=30)`**
    - `cwd` 必须解析到 `REMOTE_PROJECT_ROOT` 内，只决定 shell 的起始目录。命令能访问哪些路径由远端账号权限决定。命令通过独立进程组（`setsid`）非交互执行。超时后经同一 SSH 长连接向原进程组发送 `TERM`，必要时发送 `KILL`，并检查组内是否仍有活动进程。
    - MCP 客户端取消调用时，服务通过同一 SSH 连接尝试终止已启动的进程组。连接中断或终止通道不可用时，远端进程可能继续运行。
    - 返回 `exit_code`、`stdout`、`stderr`、`stdout_truncated`、`stderr_truncated`、`duration_ms`、`timed_out` 和 `process_state`（`exited` / `terminated` / `still_running` / `unknown`）。超时响应附带 `error_code: "TIMEOUT"` 及已捕获的 `stdout`/`stderr`。
-   - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数，并返回 `output_id`。预览与分页共用脱敏后的输出，识别带标准 `BEGIN … PRIVATE KEY` 或 `BEGIN PGP PRIVATE KEY BLOCK` 标记的私钥内容。
-   - `ssh_exec` 与 `ssh_sudo_exec` 对两路输出使用相同规则，包括超时返回的部分输出。除私钥块外，识别 `AWS_SECRET_ACCESS_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 及以独立字段或下划线分段结尾的 `PASSWORD`、`SECRET`、`SECRET_KEY` 赋值。规则忽略大小写，保留字段名和 `=` 或 `:`，将该行余下内容替换为 `[REDACTED]`。`Bearer ` 后也按此方式遮盖。无标记的令牌和跨行凭据值不在这些单行规则的覆盖范围内。
+   - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数，并返回 `output_id`。预览与分页共用去噪、脱敏后的输出，识别带标准 `BEGIN … PRIVATE KEY` 或 `BEGIN PGP PRIVATE KEY BLOCK` 标记的私钥内容。
+   - 两个前台命令工具都保留 CRLF 和 Unicode，移除 ANSI CSI（如颜色、清行）、单行 OSC（如超链接）、字符集切换转义、响铃和退格控制符。单独的 CR 表示进度重绘，只保留最后一帧。单帧超过 65,536 个脱敏后字符时流式保留整帧，后续重绘另起一行。`ssh_search` 匹配结果和文件正文保留原语义。
+   - `ssh_exec` 与 `ssh_sudo_exec` 对两路输出使用相同规则，包括超时返回的部分输出。除私钥块外，识别 `AWS_SECRET_ACCESS_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 及以独立字段或下划线分段结尾的 `PASSWORD`、`SECRET`、`SECRET_KEY` 赋值。规则忽略大小写，保留字段名、`=` 或 `:` 及值前的空白，从首个非空白字符起将该行余下内容替换为 `[REDACTED]`。空值和仅含空白的提示原样保留。`Bearer ` 后也按此方式遮盖。无标记的令牌和跨行凭据值不在这些单行规则的覆盖范围内。
 2. **`ssh_output(output_id, stream="stdout", offset=0, length=8000)`**
-   - 按输出流读取 `ssh_exec` 的缓存。`offset` 从 0 开始，单位为脱敏后的字符。每页返回 `content`、`next_offset`、`cached_chars` 和 `total_chars`。用 `next_offset` 继续取回，为 `null` 时表示缓存已读完。
+   - 按输出流读取 `ssh_exec` 的缓存。`offset` 从 0 开始，单位为去噪、脱敏后的字符。每页返回 `content`、`next_offset`、`cached_chars` 和 `total_chars`。用 `next_offset` 继续取回，为 `null` 时表示缓存已读完。
    - 每个流缓存前 200,000 字符。`cached_chars` 小于 `total_chars` 时，超出部分不可分页取回，原命令预览仍保留尾部。服务进程内最多保留最近 8 次有截断的命令结果，重启后 ID 失效。
 3. **`ssh_search(pattern, sub_path=".", max_results=50, include_hidden=False)`**
    - 按字面量搜索。优先使用 `rg`，缺少时使用 `git grep`。默认跳过隐藏文件和目录，并遵循 `.gitignore` 规则；`include_hidden=True` 允许搜索隐藏文件与目录（仍遵循忽略规则）。无匹配时返回 `exit_code=1` 和空的 `matches`。
@@ -123,6 +157,14 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 7. **`ssh_patch_file(rel_path, edits, expected_sha256)`**
    - 仅编辑已有的普通 UTF-8 文件。传入读取时的原始字节哈希和非空数组，例如 `[{"old_text":"port=80","new_text":"port=443"}]`。每项仅含这两个字符串字段，非空的 `old_text` 必须在上一步结果中恰好匹配一次。任一步失败均不发布。
    - 精确匹配包含换行的文本，保留 BOM 和未编辑部分的原始换行。与整文件写入共用实例写锁、临时文件和原子替换。返回新 `sha256` 和零上下文 Unified Diff 预览 `diff`，超过 `SSH_MAX_OUTPUT_CHARS` 时截断并设 `diff_truncated=true`。
+
+8. **`ssh_job_start(command, cwd=".")`** 按项目 realpath 校验工作目录，在远端以登录账号通过 `/bin/sh -c` 启动非交互后台任务，stdin 为 `/dev/null`。返回 `job_id`，SSH 重连或本地 MCP 重启后仍可查询。只有显式调用此工具才启动持久任务。命令拥有该账号原有权限，工作目录检查不能充当文件系统沙箱。
+9. **`ssh_job_status(job_id, offset=0, length=8000)`** 返回状态、可用的组长退出码（信号退出为负数）和毫秒耗时。stdout 与 stderr 合并，按 UTF-8 解码并应用与 `ssh_exec` 相同的控制序列清理和脱敏规则，再按 Unicode 字符分页。后台日志保留独立 CR 分隔的各帧，已发布的游标可继续使用。运行中只发布完整行；最后一个无换行片段在正常结束或达到日志上限后可读。`offset` 从 0 开始，可等于 `available_chars`，超过则报错。每次用 `next_offset` 接着读，空页时游标不变。连续轮询仅通过 SFTP 补读新增字节；MCP 进程仅在内存中为最近查询的 8 个任务保留有界原始前缀。进程重启或前缀被淘汰后，下一次读取会从远端重建前缀，以保持脱敏后的游标稳定。每页最多 8,000 字符且受 `SSH_MAX_OUTPUT_CHARS` 限制。
+10. **`ssh_job_kill(job_id)`** 请求监护进程向任务组发 TERM，约一秒后仍有成员则重新核验并发 KILL。监护进程持有组长 PID，核对 Linux 启动标识、进程起始时间、组与会话 ID。`running` 表示仍在监控，组长退出后也会等待组内剩余进程；`exited`、`killed` 表示已观测到组内没有非僵尸成员。`lost` 表示身份或终止结果无法确认，可能有残留进程。遇到超时、断线或结果不确定，请用返回结果或错误详情中的 ID 查状态，避免自动重发启动或终止。
+
+后台工具要求远端 Linux、可用的 `/proc`、procps 的 `/bin/ps`、POSIX 兼容的 SSH 命令解释器以及 Python 3.9+。监护进程和命令使用独立会话。远端重启、账号登出策略或服务管理器仍可能终止它们。主动脱离任务组的子进程超出观测范围。适用于普通编译、测试，不提供 sudo 作业。
+
+元数据及原始日志存于远端 `~/.ghosthand-jobs/<项目绝对 realpath 的 SHA-256>/<job_id>/`，目录 0700、文件 0600。每项保留合并输出前 256 KiB，另用一个字节记录溢出；后续输出持续排空丢弃，`log_truncated` 标记截断。远端账号可以直接读取原始日志。记录手动清理：确认任务已结束后，删除对应 ID 的目录，之后查询返回 `JOB_NOT_FOUND`。任务数和总磁盘用量由该账号管理。
 
 工具均回显 `request_id` 和 `target`，并按工具回显解析后的 `cwd`、`path` 或 `output_id`。默认在 `structuredContent` 返回完整结构化结果、在 `content` 返回简短摘要（设 `SSH_MCP_COMPAT_FULL_CONTENT=1` 可在 `content` 保留完整 JSON）。
 

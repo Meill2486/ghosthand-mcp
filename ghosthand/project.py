@@ -10,13 +10,15 @@ from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
+import anyio
 import asyncssh
 from pydantic import Field
 
-from . import remote_exec, remote_files, sudo
+from . import remote_exec, remote_files, remote_jobs, sudo
 from .errors import MISSING_PATH, RECONNECT_ERRORS, GhosthandError
 from .exec_output import OUTPUT_PAGE_CHARS, OutputCache
 from .settings import Settings
+from .ssh_config import Endpoint
 
 logger = logging.getLogger("ghosthand-mcp")
 
@@ -34,9 +36,11 @@ class SSHProject:
         self.sudo_enabled = os.environ.get("SSH_MCP_ENABLE_SUDO") == "1"
         self._sudo_slot = asyncio.Lock()
         self._connection: asyncssh.SSHClientConnection | None = None
+        self._jumps: list[asyncssh.SSHClientConnection] = []
         self._sftp: asyncssh.SFTPClient | None = None
         self._root: PurePosixPath | None = None
         self.outputs = OutputCache()
+        self._job_logs: dict[str, bytes] = {}
 
     @cached_property
     def settings(self) -> Settings:
@@ -107,13 +111,80 @@ class SSHProject:
         self._sftp = None
         self._connection = None
         self._root = None
-        if sftp is not None:
-            with suppress(Exception):
-                sftp.exit()
+        connections, self._jumps = self._jumps, []
         if connection is not None:
-            with suppress(Exception):
-                connection.close()
-                await connection.wait_closed()
+            connections.append(connection)
+        connections.reverse()
+        with anyio.CancelScope(shield=True):
+            if sftp is not None:
+                with suppress(Exception):
+                    sftp.exit()
+            for conn in connections:
+                with suppress(Exception):
+                    conn.close()
+            if sftp is not None:
+                with suppress(Exception):
+                    await sftp.wait_closed()
+            for conn in connections:
+                with suppress(Exception):
+                    await conn.wait_closed()
+
+    async def _connect(
+        self, endpoint: Endpoint, *, target: bool
+    ) -> asyncssh.SSHClientConnection:
+        cfg = self.settings
+        connect_kwargs: dict[str, Any] = {
+            "port": endpoint.port,
+            "username": endpoint.user,
+            "known_hosts": cfg.known_hosts,
+            "client_keys": () if endpoint.keys is None else list(endpoint.keys) or None,
+            "config": None,
+            "agent_forwarding": False,
+            "x11_forwarding": False,
+            "gss_kex": False,
+            "x509_trusted_certs": None,
+            "keepalive_interval": cfg.keepalive_interval,
+            "connect_timeout": 15,
+        }
+        if self._jumps:
+            connect_kwargs["tunnel"] = self._jumps[-1]
+        if target:
+            if cfg.key_passphrase:
+                connect_kwargs["passphrase"] = cfg.key_passphrase
+            if cfg.password:
+                connect_kwargs["password"] = cfg.password
+        logger.info(
+            "Connecting AsyncSSH to %s@%s:%d",
+            endpoint.user,
+            endpoint.host,
+            endpoint.port,
+        )
+        try:
+            if endpoint.port != 22:
+                # AsyncSSH normally retries a missing port-specific key against port 22.
+                connect_kwargs["known_hosts"] = asyncssh.read_known_hosts(
+                    cfg.known_hosts
+                )._match
+            return await asyncssh.connect(endpoint.host, **connect_kwargs)
+        except FileNotFoundError as exc:
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "SSH known_hosts or key file does not exist",
+            ) from exc
+        except (
+            asyncssh.PermissionDenied,
+            asyncssh.HostKeyNotVerifiable,
+            asyncssh.KeyImportError,
+            asyncssh.KeyEncryptionError,
+            asyncio.TimeoutError,
+        ):
+            raise
+        except (OSError, asyncssh.Error) as exc:
+            raise GhosthandError("CONNECTION_FAILED", "SSH connection failed") from exc
+        except ValueError as exc:
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH connection configuration is invalid"
+            ) from exc
 
     @asynccontextmanager
     async def _session(
@@ -130,50 +201,17 @@ class SSHProject:
             ):
                 await self._close()
                 cfg = self.settings
-                connect_kwargs: dict[str, Any] = {
-                    "port": cfg.port,
-                    "username": cfg.user,
-                    "known_hosts": cfg.known_hosts,
-                    "client_keys": [cfg.key] if cfg.key else (),
-                    "config": None,
-                    "agent_forwarding": False,
-                    "x11_forwarding": False,
-                    "keepalive_interval": cfg.keepalive_interval,
-                    "connect_timeout": 15,
-                }
-                if cfg.key_passphrase:
-                    connect_kwargs["passphrase"] = cfg.key_passphrase
-                if cfg.password:
-                    connect_kwargs["password"] = cfg.password
-
-                logger.info(
-                    "Connecting AsyncSSH to %s@%s:%d", cfg.user, cfg.host, cfg.port
+                target = Endpoint(
+                    cfg.host,
+                    cfg.user,
+                    cfg.port,
+                    (cfg.key,) if cfg.key else cfg.identity_files,
                 )
                 try:
-                    connection = await asyncssh.connect(cfg.host, **connect_kwargs)
-                except FileNotFoundError as exc:
-                    raise GhosthandError(
-                        "CONFIG_INVALID", "SSH known_hosts or key file does not exist"
-                    ) from exc
-                except (
-                    asyncssh.PermissionDenied,
-                    asyncssh.HostKeyNotVerifiable,
-                    asyncssh.KeyImportError,
-                    asyncssh.KeyEncryptionError,
-                    asyncio.TimeoutError,
-                ):
-                    raise
-                except (OSError, asyncssh.Error) as exc:
-                    raise GhosthandError(
-                        "CONNECTION_FAILED", "SSH connection failed"
-                    ) from exc
-                except ValueError as exc:
-                    raise GhosthandError(
-                        "CONFIG_INVALID", "SSH connection configuration is invalid"
-                    ) from exc
-                self._connection = connection
-                try:
-                    self._sftp = await connection.start_sftp_client()
+                    for jump in cfg.jumps:
+                        self._jumps.append(await self._connect(jump, target=False))
+                    self._connection = await self._connect(target, target=True)
+                    self._sftp = await self._connection.start_sftp_client()
                     self._root = PurePosixPath(await self._sftp.realpath(str(cfg.root)))
                     if not self._root.is_absolute() or not await self._sftp.isdir(
                         str(self._root)
@@ -218,6 +256,42 @@ class SSHProject:
         """Run a non-interactive shell command; use ssh_output when an output_id is returned."""
         async with self._request("cwd", cwd) as details:
             return await remote_exec.execute(self, details, command, cwd, timeout)
+
+    async def ssh_job_start(self, command: str, cwd: str = ".") -> dict[str, Any]:
+        """Explicitly start a persistent background shell job. Never retry automatically."""
+        async with self._request("cwd", cwd) as details:
+            return await remote_jobs.perform(
+                self._session(),
+                self.settings,
+                details,
+                "start",
+                uuid4().hex,
+                command=command,
+                cwd=cwd,
+            )
+
+    async def ssh_job_status(
+        self, job_id: str, offset: int = 0, length: int = OUTPUT_PAGE_CHARS
+    ) -> dict[str, Any]:
+        """Read job state and merged redacted log by character offset. Poll using next_offset."""
+        async with self._request("job_id", job_id) as details:
+            return await remote_jobs.perform(
+                self._session(),
+                self.settings,
+                details,
+                "status",
+                job_id,
+                log_prefixes=self._job_logs,
+                offset=offset,
+                length=length,
+            )
+
+    async def ssh_job_kill(self, job_id: str) -> dict[str, Any]:
+        """Request verified group termination. Check status after uncertain delivery."""
+        async with self._request("job_id", job_id) as details:
+            return await remote_jobs.perform(
+                self._session(), self.settings, details, "kill", job_id
+            )
 
     async def ssh_output(
         self,

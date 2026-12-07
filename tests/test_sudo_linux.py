@@ -97,7 +97,8 @@ async def test_isolated_sudo(tmp_path, monkeypatch, caplog, policy):
             wrong = await project.ssh_sudo_exec(argv)
             assert wrong["error_code"] == "SUDO_NOT_STARTED" and wrong["exit_code"] != 0
             assert "incorrect-synthetic" not in repr(wrong)
-        logs = await project.ssh_exec("find logs -type f -exec cat {} +")
+        # Keep an unterminated password prompt separate from the next audit file.
+        logs = await project.ssh_exec(r"find logs -type f -exec cat {} \; -printf '\n'")
         assert logs["exit_code"] == 0 and "uid=0" in logs["stdout"], logs
         assert not logs["stdout_truncated"]
         assert not any(

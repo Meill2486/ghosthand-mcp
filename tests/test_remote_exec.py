@@ -63,7 +63,7 @@ async def test_exec_timeout_cancels_group_and_keeps_partial_output(
 
     async def stdout(_size):
         if running.stdout.read.await_count == 1:
-            return "partial DB_PASSWORD=synthetic"
+            return "working\rpartial DB_PASS\x1b[0mWORD=synthetic\r"
         await asyncio.Event().wait()
 
     running.stdout.read.side_effect = stdout

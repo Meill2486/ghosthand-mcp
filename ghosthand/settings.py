@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from dotenv import dotenv_values
 
 from .errors import GhosthandError
+from .ssh_config import Endpoint, resolve_alias
 
 OUTPUT_LIMIT = 20_000
 
@@ -28,6 +31,13 @@ class Settings:
     output_limit: int = OUTPUT_LIMIT
     target_name: str | None = None
     compat_full_content: bool = False
+    jumps: tuple[Endpoint, ...] = ()
+    identity_files: tuple[str, ...] | None = None
+    command_blacklist: tuple[re.Pattern[str], ...] = ()
+
+    def check_command(self, command: str) -> None:
+        if any(rule.search(command) for rule in self.command_blacklist):
+            raise GhosthandError("COMMAND_BLOCKED", "Command blocked by local policy")
 
     @property
     def target(self) -> str:
@@ -59,11 +69,16 @@ class Settings:
             get(name).strip()
             for name in ("SSH_HOST", "SSH_USER", "REMOTE_PROJECT_ROOT")
         )
+        alias = get("SSH_HOST_ALIAS").strip()
+        if host and alias:
+            raise GhosthandError(
+                "CONFIG_INVALID", "SSH_HOST and SSH_HOST_ALIAS are mutually exclusive"
+            )
         missing = [
             name
             for name, value in (
-                ("SSH_HOST", host),
-                ("SSH_USER", user),
+                ("SSH_HOST or SSH_HOST_ALIAS", host or alias),
+                ("SSH_USER", user or alias),
                 ("REMOTE_PROJECT_ROOT", root),
             )
             if not value
@@ -116,8 +131,34 @@ class Settings:
         known_hosts = get("SSH_KNOWN_HOSTS").strip() or "~/.ssh/known_hosts"
         key = get("SSH_KEY_PATH").strip()
         compat_raw = get("SSH_MCP_COMPAT_FULL_CONTENT").strip().lower()
+        command_blacklist: list[re.Pattern[str]] = []
+        try:
+            rules: object = json.loads(get("SSH_COMMAND_BLACKLIST").strip() or "[]")
+            if not isinstance(rules, list):
+                raise TypeError
+            for rule in rules:
+                if not isinstance(rule, str) or not rule.strip():
+                    raise ValueError
+                command_blacklist.append(re.compile(rule))
+        except (TypeError, ValueError, re.error, OverflowError, RecursionError):
+            raise GhosthandError(
+                "CONFIG_INVALID",
+                "SSH_COMMAND_BLACKLIST must be a JSON array of nonempty valid regex strings",
+            ) from None
+
+        jumps = ()
+        identity_files = None
+        if alias:
+            endpoint, jumps = resolve_alias(
+                alias, user, port if get("SSH_PORT") else None
+            )
+            host, user, port = endpoint.host, endpoint.user, endpoint.port
+            identity_files = endpoint.keys
 
         return cls(
+            command_blacklist=tuple(command_blacklist),
+            jumps=jumps,
+            identity_files=identity_files,
             host=host,
             user=user,
             root=PurePosixPath(root),

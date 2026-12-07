@@ -9,7 +9,35 @@ from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, TextContent
 
 from ghosthand.mcp_server import create_server
+from ghosthand.project import SSHProject
 from ghosthand.settings import OUTPUT_LIMIT
+
+
+@pytest.mark.parametrize("tool", ["ssh_exec", "ssh_job_start"])
+async def test_blocked_command_before_ssh(tool, project_env, monkeypatch, remote):
+    _, connect, connection, _ = remote
+    monkeypatch.setenv("SSH_HOST", "example.invalid")
+    monkeypatch.setenv("SSH_USER", "tester")
+    monkeypatch.setenv("REMOTE_PROJECT_ROOT", "/srv/project")
+    monkeypatch.setenv("SSH_PASSWORD", "private-password")
+    monkeypatch.setenv("SSH_COMMAND_BLACKLIST", '["private-[0-9]{2,4}"]')
+    result = await create_server(SSHProject()).call_tool(
+        tool, {"command": "echo private-123", "cwd": "src"}
+    )
+    assert isinstance(result, CallToolResult) and result.isError
+    payload = result.structuredContent
+    assert payload is not None and payload["error_code"] == "COMMAND_BLOCKED"
+    assert payload["details"] == {
+        "request_id": payload["details"]["request_id"],
+        "target": "tester@example.invalid:22",
+        "cwd": "src",
+    }
+    text = result.content[0]
+    assert isinstance(text, TextContent) and json.loads(text.text) == payload
+    assert "private" not in text.text
+    connect.assert_not_called()
+    connection.create_process.assert_not_called()
+    connection.start_sftp_client.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -108,7 +136,7 @@ async def test_unknown_tool_argument_rejected_before_ssh(
     sftp.open.assert_not_called()
 
 
-async def test_stdio_lists_seven_tools(project_env, remote_root, server_script):
+async def test_stdio_lists_default_tools(project_env, remote_root, server_script):
     (project_env / ".ghosthand.env").write_text("SSH_MCP_ENABLE_SUDO=1\n")
     params = StdioServerParameters(
         command=sys.executable,
@@ -131,6 +159,9 @@ async def test_stdio_lists_seven_tools(project_env, remote_root, server_script):
         )
         assert {tool.name for tool in tools.tools} == {
             "ssh_exec",
+            "ssh_job_start",
+            "ssh_job_status",
+            "ssh_job_kill",
             "ssh_output",
             "ssh_search",
             "ssh_ls",
@@ -176,6 +207,9 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
     descriptions = {tool.name: tool.description for tool in tools.tools}
     assert set(descriptions) == {
         "ssh_exec",
+        "ssh_job_start",
+        "ssh_job_status",
+        "ssh_job_kill",
         "ssh_output",
         "ssh_search",
         "ssh_ls",
@@ -214,6 +248,9 @@ async def test_stdio_defers_missing_settings_until_tool_call(
     )
     calls = {
         "ssh_exec": {"command": "true"},
+        "ssh_job_start": {"command": "true"},
+        "ssh_job_status": {"job_id": "a" * 32},
+        "ssh_job_kill": {"job_id": "a" * 32},
         "ssh_output": {"output_id": "id"},
         "ssh_search": {"pattern": "needle"},
         "ssh_ls": {},
@@ -268,7 +305,7 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 7
+        assert len(tools.tools) == 10
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None

@@ -175,6 +175,7 @@ async def execute(
             "INVALID_ARGUMENT",
             "Provide a nonempty command and a positive timeout",
         )
+    project.settings.check_command(command)
     async with project._session() as (connection, sftp, root):
         details["cwd"] = str(root / path)
         directory = await resolve_path(sftp, root, path)

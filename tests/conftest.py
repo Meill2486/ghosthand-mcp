@@ -54,6 +54,7 @@ def remote(monkeypatch, process, remote_root):
         link=AsyncMock(),
         remove=AsyncMock(),
         exit=Mock(),
+        wait_closed=AsyncMock(),
     )
     connection = SimpleNamespace(
         is_closed=Mock(return_value=False),
