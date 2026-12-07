@@ -158,13 +158,20 @@ async def test_read_long_line_counts_full_file_and_caps_decoded_characters(
     assert result["sha256"] == sha256(original).hexdigest()
 
 
+@pytest.mark.parametrize("patch", [False, True])
 async def test_existing_write_is_atomic_and_preserves_permissions(
-    remote, mock_files, remote_root
+    remote, mock_files, remote_root, patch
 ):
     project, _, _, sftp = remote
     events, writer = mock_files(sftp, b"old")
     new = "新内容"
-    result = await project.ssh_write_file("file", new, sha256(b"old").hexdigest())
+    expected = sha256(b"old").hexdigest()
+    if patch:
+        result = await project.ssh_patch_file(
+            "file", [{"old_text": "old", "new_text": new}], expected
+        )
+    else:
+        result = await project.ssh_write_file("file", new, expected)
     temporary = sftp.posix_rename.call_args.args[0]
     assert PurePosixPath(temporary).parent == PurePosixPath(remote_root)
     assert [call[0] for call in events.mock_calls] == [
@@ -188,14 +195,21 @@ async def test_existing_write_is_atomic_and_preserves_permissions(
     sftp.remove.assert_not_called()
 
 
+@pytest.mark.parametrize("patch", [False, True])
 async def test_write_conflict_never_opens_a_temporary_file(
-    remote, mock_files, remote_root
+    remote, mock_files, remote_root, patch
 ):
     project, _, _, sftp = remote
     newer = b"newer" * 50_000
     events, writer = mock_files(sftp, newer)
     with pytest.raises(GhosthandError, match="SHA-256 conflict") as error:
-        await project.ssh_write_file("file", "mine", sha256(b"old").hexdigest())
+        expected = sha256(b"old").hexdigest()
+        if patch:
+            await project.ssh_patch_file(
+                "file", [{"old_text": "old", "new_text": "mine"}], expected
+            )
+        else:
+            await project.ssh_write_file("file", "mine", expected)
     assert error.value.error_code == "SHA256_CONFLICT"
     assert error.value.details["current_sha256"] == sha256(newer).hexdigest()
     assert error.value.details["path"] == f"{remote_root}/file"
@@ -303,7 +317,41 @@ async def test_write_rejects_destination_symlink(remote):
     sftp.lstat.return_value = asyncssh.SFTPAttrs(type=FILEXFER_TYPE_SYMLINK)
     with pytest.raises(ValueError, match="regular file"):
         await project.ssh_write_file("link", "text")
+    with pytest.raises(ValueError, match="regular file"):
+        await project.ssh_patch_file(
+            "link", [{"old_text": "a", "new_text": ""}], "0" * 64
+        )
     sftp.open.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("original", "old", "code"),
+    [
+        (b"start aaa", "aa", "PATCH_MATCH_FAILED"),
+        (b"start", "missing", "PATCH_MATCH_FAILED"),
+        (b"start\xff", "a", "INVALID_ARGUMENT"),
+        (None, "missing", "SHA256_CONFLICT"),
+    ],
+)
+async def test_failed_patch_never_publishes(remote, mock_files, original, old, code):
+    project, _, _, sftp = remote
+    if original is None:
+        sftp.lstat.side_effect = asyncssh.SFTPNoSuchFile("missing")
+    _, writer = mock_files(sftp, original or b"")
+    with pytest.raises(GhosthandError) as error:
+        await project.ssh_patch_file(
+            "file",
+            [
+                {"old_text": "start", "new_text": "private replacement"},
+                {"old_text": old, "new_text": ""},
+            ],
+            sha256(original or b"").hexdigest(),
+        )
+    assert error.value.error_code == code
+    assert "private replacement" not in str(error.value.payload())
+    writer.write.assert_not_called()
+    sftp.mkdir.assert_not_called()
+    sftp.posix_rename.assert_not_called()
 
 
 async def test_create_only_conflicts_with_hash_and_an_existing_destination(remote):

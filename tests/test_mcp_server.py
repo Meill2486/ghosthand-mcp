@@ -1,6 +1,7 @@
 # pyright: standard
 import json
 import sys
+from hashlib import sha256
 
 import pytest
 from mcp import ClientSession, StdioServerParameters
@@ -8,6 +9,74 @@ from mcp.client.stdio import stdio_client
 from mcp.types import CallToolResult, TextContent
 
 from ghosthand.mcp_server import create_server
+from ghosthand.settings import OUTPUT_LIMIT
+
+
+@pytest.mark.parametrize(
+    "replacement", ["edited", "文" * OUTPUT_LIMIT], ids=["short", "long"]
+)
+async def test_patch_result_and_diff(remote, mock_files, replacement):
+    project, _, _, sftp = remote
+    original = b"\xef\xbb\xbfprivate context\r\nold\r\nend"
+    expected = original.replace(b"old", replacement.encode())
+    _, writer = mock_files(sftp, original)
+    result = await create_server(project).call_tool(
+        "ssh_patch_file",
+        {
+            "rel_path": "file",
+            "edits": [
+                {"old_text": "old\r\n", "new_text": "first\r\n"},
+                {"old_text": "first", "new_text": replacement},
+            ],
+            "expected_sha256": sha256(original).hexdigest(),
+        },
+    )
+    assert isinstance(result, CallToolResult)
+    assert not result.isError
+    payload = result.structuredContent
+    assert payload is not None
+    writer.write.assert_awaited_once_with(expected)
+    assert payload["sha256"] == sha256(expected).hexdigest()
+    diff = f"--- a/file\n+++ b/file\n@@ -2 +2 @@\n-old\r\n+{replacement}\r\n"
+    assert payload["diff"] == diff[:OUTPUT_LIMIT]
+    assert payload["diff_truncated"] == (len(diff) > OUTPUT_LIMIT)
+    text = result.content[0]
+    assert isinstance(text, TextContent) and replacement not in text.text
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {"edits": []},
+        {"edits": '[{"old_text":"x","new_text":"private replacement"}]'},
+        {"edits": [{"old_text": "", "new_text": "private replacement"}]},
+        {
+            "edits": [
+                {
+                    "old_text": "x",
+                    "new_text": "private replacement",
+                    "replace_all": True,
+                }
+            ]
+        },
+        {"edits": [{"old_text": "x"}]},
+        {},
+    ],
+)
+async def test_patch_argument_validation(remote, args):
+    project, connect, _, _ = remote
+    arguments = {
+        "rel_path": "file",
+        "edits": [{"old_text": "x", "new_text": "private replacement"}],
+    }
+    if args:
+        arguments.update(expected_sha256="0" * 64, **args)
+    result = await create_server(project).call_tool("ssh_patch_file", arguments)
+    assert isinstance(result, CallToolResult) and result.isError
+    assert result.structuredContent is not None
+    assert result.structuredContent["error_code"] == "INVALID_ARGUMENT"
+    assert "private replacement" not in str(result)
+    connect.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -39,7 +108,7 @@ async def test_unknown_tool_argument_rejected_before_ssh(
     sftp.open.assert_not_called()
 
 
-async def test_stdio_lists_six_tools(project_env, remote_root, server_script):
+async def test_stdio_lists_seven_tools(project_env, remote_root, server_script):
     (project_env / ".ghosthand.env").write_text("SSH_MCP_ENABLE_SUDO=1\n")
     params = StdioServerParameters(
         command=sys.executable,
@@ -67,6 +136,7 @@ async def test_stdio_lists_six_tools(project_env, remote_root, server_script):
             "ssh_ls",
             "ssh_read_file",
             "ssh_write_file",
+            "ssh_patch_file",
         }
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
@@ -112,6 +182,7 @@ async def test_stdio_lists_sudo_guidance_when_enabled(project_env, server_script
         "ssh_read_file",
         "ssh_write_file",
         "ssh_sudo_exec",
+        "ssh_patch_file",
     }
     sudo_description = descriptions["ssh_sudo_exec"]
     assert sudo_description is not None
@@ -148,6 +219,11 @@ async def test_stdio_defers_missing_settings_until_tool_call(
         "ssh_ls": {},
         "ssh_read_file": {"rel_path": "file.txt"},
         "ssh_write_file": {"rel_path": "file.txt", "content": "text"},
+        "ssh_patch_file": {
+            "rel_path": "file.txt",
+            "edits": [{"old_text": "a", "new_text": "b"}],
+            "expected_sha256": "0" * 64,
+        },
     }
     async with (
         stdio_client(params) as (reader, writer),
@@ -192,7 +268,7 @@ async def test_stdio_loads_project_dotenv_with_precedence(
     ):
         await session.initialize()
         tools = await session.list_tools()
-        assert len(tools.tools) == 6
+        assert len(tools.tools) == 7
         result = await session.call_tool("ssh_read_file", {"rel_path": "../outside"})
         assert result.isError
         assert result.structuredContent is not None

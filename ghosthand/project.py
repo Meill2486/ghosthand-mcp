@@ -7,10 +7,11 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from functools import cached_property
 from pathlib import PurePosixPath
-from typing import Any, Literal, TypeVar
+from typing import Annotated, Any, Literal, TypeVar
 from uuid import uuid4
 
 import asyncssh
+from pydantic import Field
 
 from . import remote_exec, remote_files, sudo
 from .errors import MISSING_PATH, RECONNECT_ERRORS, GhosthandError
@@ -278,6 +279,23 @@ class SSHProject:
     ) -> dict[str, Any]:
         """Write UTF-8 atomically with optional SHA-256 or create-only protection."""
         async with self._request("path", rel_path) as details:
-            return await remote_files.write_file(
-                self, details, rel_path, content, expected_sha256, create_only
+            return await remote_files.update_file(
+                self,
+                details,
+                rel_path,
+                content.encode("utf-8"),
+                expected_sha256,
+                create_only,
+            )
+
+    async def ssh_patch_file(
+        self,
+        rel_path: str,
+        edits: Annotated[list[remote_files.TextEdit], Field(min_length=1)],
+        expected_sha256: str,
+    ) -> dict[str, Any]:
+        """Atomically apply ordered unique text replacements to an existing UTF-8 file matching the required SHA-256."""
+        async with self._request("path", rel_path) as details:
+            return await remote_files.update_file(
+                self, details, rel_path, edits, expected_sha256, False
             )

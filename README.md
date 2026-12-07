@@ -17,7 +17,7 @@ Local AI Client (Codex / Claude / Cursor / Antigravity)
    ▼
 server.py → ghosthand.mcp_server (FastMCP) → ghosthand.project (SSHProject)
    │  Single AsyncSSH Encrypted Connection (keepalive=30s)
-   ├──► Persistent SFTP Channel  ──► ssh_ls / ssh_read_file / ssh_write_file (SHA-256 + atomic rename)
+   ├──► Persistent SFTP Channel  ──► ssh_ls / ssh_read_file / ssh_write_file / ssh_patch_file
    └──► Semaphore(4) Exec Pool   ──► ssh_exec / ssh_search (rg -> git grep)
    ▼
 Remote Linux sshd (exec as SSH_USER)
@@ -94,13 +94,14 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 
 ---
 
-## 默认暴露的 6 个 MCP 工具
+## 默认暴露的 7 个 MCP 工具
 
 1. **`ssh_exec(command, cwd=".", timeout=30)`**
    - `cwd` 必须解析到 `REMOTE_PROJECT_ROOT` 内，只决定 shell 的起始目录。命令能访问哪些路径由远端账号权限决定。命令通过独立进程组（`setsid`）非交互执行。超时后经同一 SSH 长连接向原进程组发送 `TERM`，必要时发送 `KILL`，并检查组内是否仍有活动进程。
    - MCP 客户端取消调用时，服务通过同一 SSH 连接尝试终止已启动的进程组。连接中断或终止通道不可用时，远端进程可能继续运行。
    - 返回 `exit_code`、`stdout`、`stderr`、`stdout_truncated`、`stderr_truncated`、`duration_ms`、`timed_out` 和 `process_state`（`exited` / `terminated` / `still_running` / `unknown`）。超时响应附带 `error_code: "TIMEOUT"` 及已捕获的 `stdout`/`stderr`。
    - `stdout` 和 `stderr` 分别限制字符数（默认每流 20,000），超长时保留开头约 40% 与结尾约 60%，中间提示省略字符数，并返回 `output_id`。预览与分页共用脱敏后的输出，识别带标准 `BEGIN … PRIVATE KEY` 或 `BEGIN PGP PRIVATE KEY BLOCK` 标记的私钥内容。
+   - `ssh_exec` 与 `ssh_sudo_exec` 对两路输出使用相同规则，包括超时返回的部分输出。除私钥块外，识别 `AWS_SECRET_ACCESS_KEY`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`GITHUB_TOKEN` 及以独立字段或下划线分段结尾的 `PASSWORD`、`SECRET`、`SECRET_KEY` 赋值。规则忽略大小写，保留字段名和 `=` 或 `:`，将该行余下内容替换为 `[REDACTED]`。`Bearer ` 后也按此方式遮盖。无标记的令牌和跨行凭据值不在这些单行规则的覆盖范围内。
 2. **`ssh_output(output_id, stream="stdout", offset=0, length=8000)`**
    - 按输出流读取 `ssh_exec` 的缓存。`offset` 从 0 开始，单位为脱敏后的字符。每页返回 `content`、`next_offset`、`cached_chars` 和 `total_chars`。用 `next_offset` 继续取回，为 `null` 时表示缓存已读完。
    - 每个流缓存前 200,000 字符。`cached_chars` 小于 `total_chars` 时，超出部分不可分页取回，原命令预览仍保留尾部。服务进程内最多保留最近 8 次有截断的命令结果，重启后 ID 失效。
@@ -119,6 +120,10 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
    - `create_only=True` 仅在目标不存在时创建（与 `expected_sha256` 互斥），优先通过 SFTP 硬链接原子发布（不支持时回退 `rename`），并发创建同一路径仅一个请求成功。
    - 自动按需创建项目内缺失的父目录，先写入同目录 `0o600` 临时文件并尽量保留原文件权限，再原子替换目标文件。
 
+7. **`ssh_patch_file(rel_path, edits, expected_sha256)`**
+   - 仅编辑已有的普通 UTF-8 文件。传入读取时的原始字节哈希和非空数组，例如 `[{"old_text":"port=80","new_text":"port=443"}]`。每项仅含这两个字符串字段，非空的 `old_text` 必须在上一步结果中恰好匹配一次。任一步失败均不发布。
+   - 精确匹配包含换行的文本，保留 BOM 和未编辑部分的原始换行。与整文件写入共用实例写锁、临时文件和原子替换。返回新 `sha256` 和零上下文 Unified Diff 预览 `diff`，超过 `SSH_MAX_OUTPUT_CHARS` 时截断并设 `diff_truncated=true`。
+
 工具均回显 `request_id` 和 `target`，并按工具回显解析后的 `cwd`、`path` 或 `output_id`。默认在 `structuredContent` 返回完整结构化结果、在 `content` 返回简短摘要（设 `SSH_MCP_COMPAT_FULL_CONTENT=1` 可在 `content` 保留完整 JSON）。
 
 错误返回结构化字段 `error_code`、`message` 和 `details`：
@@ -133,6 +138,7 @@ SSH_KNOWN_HOSTS=C:/Users/Developer/.ssh/known_hosts
 | `CONNECTION_FAILED` / `AUTH_FAILED` / `HOST_KEY_FAILED` | SSH 连接、认证或主机密钥校验失败 |
 | `SHA256_CONFLICT` | 文件已变化或不存在，`details.current_sha256` 为当前哈希（不存在时为 `null`） |
 | `TARGET_EXISTS` | `create_only=True` 时目标已存在 |
+| `PATCH_MATCH_FAILED` | 某一项编辑匹配零次或多次，整批修改未写入 |
 | `TIMEOUT` | SSH 操作超时 |
 | `ATOMIC_UNSUPPORTED` | 服务端不支持所需的原子写入操作 |
 | `EXEC_START_FAILED` | 无法启动隔离的远端进程组 |

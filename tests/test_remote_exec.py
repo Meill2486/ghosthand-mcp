@@ -63,7 +63,7 @@ async def test_exec_timeout_cancels_group_and_keeps_partial_output(
 
     async def stdout(_size):
         if running.stdout.read.await_count == 1:
-            return "partial"
+            return "partial DB_PASSWORD=synthetic"
         await asyncio.Event().wait()
 
     running.stdout.read.side_effect = stdout
@@ -76,7 +76,7 @@ async def test_exec_timeout_cancels_group_and_keeps_partial_output(
     assert result["error_code"] == "TIMEOUT"
     assert result["process_state"] == state
     assert result["request_id"]
-    assert result["stdout"] == "partial"
+    assert result["stdout"] == "partial DB_PASSWORD=[REDACTED]"
     control.close.assert_called_once()
     cancel = shlex.split(connection.create_process.call_args.args[0])
     assert cancel[-1] == "123"

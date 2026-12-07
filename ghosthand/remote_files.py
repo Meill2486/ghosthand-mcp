@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import difflib
 import io
 import re
 from collections.abc import AsyncGenerator
@@ -8,7 +9,7 @@ from contextlib import aclosing, suppress
 from hashlib import sha256
 from pathlib import PurePosixPath
 from stat import S_IMODE
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from uuid import uuid4
 
 import asyncssh
@@ -17,6 +18,8 @@ from asyncssh.constants import (
     FILEXFER_TYPE_REGULAR,
     FILEXFER_TYPE_SYMLINK,
 )
+from pydantic import ConfigDict, Field, with_config
+from typing_extensions import TypedDict
 
 from .errors import MISSING_PATH, GhosthandError
 
@@ -222,11 +225,64 @@ async def read_file(
     return {**await project._run_idempotent(_op), **details}
 
 
-async def write_file(
+@with_config(ConfigDict(extra="forbid"))
+class TextEdit(TypedDict):
+    old_text: Annotated[str, Field(min_length=1)]
+    new_text: str
+
+
+def _apply_patch(
+    original: bytearray, edits: list[TextEdit], path: PurePosixPath, limit: int
+) -> tuple[bytes, dict[str, Any]]:
+    try:
+        before = original.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Destination must contain valid UTF-8"
+        ) from None
+
+    after = before
+    for index, edit in enumerate(edits, 1):
+        old = edit["old_text"]
+        start = after.find(old)
+        if start < 0 or after.find(old, start + 1) >= 0:
+            raise GhosthandError(
+                "PATCH_MATCH_FAILED", f"Edit {index} must match exactly once"
+            )
+        after = after[:start] + edit["new_text"] + after[start + len(old) :]
+
+    encoding = "utf-8-sig" if original.startswith(codecs.BOM_UTF8) else "utf-8"
+    try:
+        data = after.encode(encoding)
+    except UnicodeEncodeError:
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Replacement must be valid UTF-8"
+        ) from None
+    lines = difflib.unified_diff(
+        list(io.StringIO(before, newline="")),
+        list(io.StringIO(after, newline="")),
+        fromfile=f"a/{path}",
+        tofile=f"b/{path}",
+        n=0,
+    )
+    preview = io.StringIO()
+    truncated = False
+    for line in lines:
+        if not line.endswith(("\r", "\n")):
+            line += "\n\\ No newline at end of file\n"
+        remaining = limit - preview.tell()
+        preview.write(line[:remaining])
+        if len(line) > remaining:
+            truncated = True
+            break
+    return data, {"diff": preview.getvalue(), "diff_truncated": truncated}
+
+
+async def update_file(
     project: SSHProject,
     details: dict[str, Any],
     rel_path: str,
-    content: str,
+    content: bytes | list[TextEdit],
     expected_sha256: str | None,
     create_only: bool,
 ) -> dict[str, Any]:
@@ -238,6 +294,8 @@ async def write_file(
             "INVALID_ARGUMENT",
             "create_only and expected_sha256 are mutually exclusive",
         )
+    if isinstance(content, list) and expected_sha256 is None:
+        raise GhosthandError("INVALID_ARGUMENT", "Patching requires expected_sha256")
     if expected_sha256 is not None and not re.fullmatch(
         r"[0-9a-fA-F]{64}", expected_sha256
     ):
@@ -245,11 +303,20 @@ async def write_file(
             "INVALID_ARGUMENT",
             "expected_sha256 must be a 64-digit hexadecimal hash",
         )
-    data = content.encode("utf-8")
+    if isinstance(content, list) and (
+        not content or any(not edit["old_text"] for edit in content)
+    ):
+        raise GhosthandError(
+            "INVALID_ARGUMENT", "Expected non-empty edits and old_text"
+        )
+    preview = {}
 
     async with project._write_lock, project._session() as (_, sftp, root):
         details["path"] = str(root / path)
-        parent = await _ensure_parent_dir(sftp, root, path.parent)
+        if isinstance(content, bytes):
+            parent = await _ensure_parent_dir(sftp, root, path.parent)
+        else:
+            parent = await resolve_path(sftp, root, path.parent)
         destination = str(parent / path.name)
         details["path"] = destination
         existing = None
@@ -263,6 +330,7 @@ async def write_file(
                 "INVALID_ARGUMENT",
                 "Existing destination must be a regular file",
             )
+        original = bytearray()
         if expected_sha256 is not None:
             current_sha256 = None
             if existing is not None:
@@ -270,6 +338,8 @@ async def write_file(
                 async with sftp.open(destination, "rb") as file:
                     while chunk := await file.read(_SFTP_READ_SIZE):
                         digest.update(chunk)
+                        if isinstance(content, list):
+                            original.extend(chunk)
                 current_sha256 = digest.hexdigest()
             if current_sha256 != expected_sha256.lower():
                 raise GhosthandError(
@@ -277,6 +347,13 @@ async def write_file(
                     "SHA-256 conflict: destination has changed or is missing",
                     current_sha256=current_sha256,
                 )
+
+        if isinstance(content, list):
+            data, preview = _apply_patch(
+                original, content, path, project.settings.output_limit
+            )
+        else:
+            data = content
 
         temporary = str(parent / f".ssh-mcp-{uuid4().hex}.tmp")
         created = False
@@ -333,5 +410,6 @@ async def write_file(
         "bytes_written": len(data),
         "sha256": sha256(data).hexdigest(),
         "atomic_method": atomic_method,
+        **preview,
         **details,
     }

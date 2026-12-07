@@ -14,6 +14,11 @@ OUTPUT_PAGE_CHARS = 8_000
 _PRIVATE_KEY_BEGIN = re.compile(
     r"-----BEGIN ([A-Z0-9 -]{0,64}PRIVATE KEY(?: BLOCK)?)-----"
 )
+_CREDENTIAL_PREFIX = re.compile(
+    r"(?<=[^a-z0-9])(?:bearer[ \t]|(?:aws_secret_access_key|openai_api_key|"
+    r"""anthropic_api_key|github_token|password|secret(?:_key)?)['"]?[ \t]*[:=])""",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 class OutputBuffer:
@@ -46,19 +51,42 @@ class OutputBuffer:
         return self.head[:head_size] + marker + self.tail[-tail_size:]
 
 
-class PagedOutputBuffer(OutputBuffer):
-    """Keep a bounded prefix and preview of the same redacted stream."""
+class RedactedOutputBuffer(OutputBuffer):
+    """Filter private key blocks and credential lines before collecting output."""
 
     def __init__(self, limit: int):
         super().__init__(limit)
-        self.capture = io.StringIO()
         self._pending = ""
         self._key_end = ""
+        self._context = "\n"
+        self._hide_line = False
 
     def _append_visible(self, text: str) -> None:
         super().append(text)
-        remaining = _OUTPUT_CAPTURE_CHARS - self.capture.tell()
-        self.capture.write(text[:remaining])
+
+    def _filter_credentials(self, text: str) -> None:
+        visible = []
+        for part in re.finditer(r"[^\r\n]+|[\r\n]+", text):
+            segment = part[0]
+            if segment[0] in "\r\n":
+                visible.append(segment)
+                self._context = "\n"
+                self._hide_line = False
+            elif not self._hide_line:
+                data = self._context + segment
+                match = _CREDENTIAL_PREFIX.search(data)
+                if match:
+                    visible.extend(
+                        (segment[: match.end() - len(self._context)], "[REDACTED]")
+                    )
+                    self._hide_line = True
+                    self._context = ""
+                else:
+                    visible.append(segment)
+                    # Keep a full field name and its boundary, even across runs of spaces.
+                    compact = re.sub(r"[ \t]+", " ", data)
+                    self._context = compact[-32:]
+        self._append_visible("".join(visible))
 
     def append(self, chunk: str, *, final: bool = False) -> None:
         data = self._pending + chunk
@@ -74,7 +102,7 @@ class PagedOutputBuffer(OutputBuffer):
                 match = _PRIVATE_KEY_BEGIN.search(data, start)
                 if match is None:
                     break
-                self._append_visible(
+                self._filter_credentials(
                     data[start : match.start()] + "[REDACTED PRIVATE KEY]"
                 )
                 self._key_end = f"-----END {match[1]}-----"
@@ -83,8 +111,19 @@ class PagedOutputBuffer(OutputBuffer):
         # Retain enough characters to recognize an armor marker split across reads.
         end = len(data) if final else max(start, len(data) - 100)
         if not self._key_end:
-            self._append_visible(data[start:end])
+            self._filter_credentials(data[start:end])
         self._pending = data[end:]
+
+
+class PagedOutputBuffer(RedactedOutputBuffer):
+    def __init__(self, limit: int):
+        super().__init__(limit)
+        self.capture = io.StringIO()
+
+    def _append_visible(self, text: str) -> None:
+        super()._append_visible(text)
+        remaining = _OUTPUT_CAPTURE_CHARS - self.capture.tell()
+        self.capture.write(text[:remaining])
 
 
 async def collect_streams(

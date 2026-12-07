@@ -1,7 +1,34 @@
 import pytest
 
 from ghosthand.errors import GhosthandError
+from ghosthand.exec_output import PagedOutputBuffer
 from ghosthand.settings import OUTPUT_LIMIT
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "AWS_SECRET_ACCESS_KEY=",
+        "OPENAI_API_KEY=",
+        "ANTHROPIC_API_KEY=",
+        ' "GITHUB_TOKEN":',
+        "Authorization: Bearer ",
+        "db_password" + " " * 180 + "=",
+        "CLIENT_SECRET=",
+        "app_secret_key:",
+    ],
+)
+def test_credential_across_single_character_reads(prefix):
+    stream = PagedOutputBuffer(1000)
+    ordinary = "passwordless=yes mysecret=value BearerCount=2\r\n"
+    for char in ordinary + prefix + '"synthetic value"\r\nnext':
+        stream.append(char)
+    stream.append("", final=True)
+    assert (
+        stream.display()
+        == stream.capture.getvalue()
+        == ordinary + prefix + "[REDACTED]\r\nnext"
+    )
 
 
 async def test_exec_output_pages_redacted_streams_and_evicts_old_entries(
@@ -17,7 +44,7 @@ async def test_exec_output_pages_redacted_streams_and_evicts_old_entries(
         prefix + begin[:18],
         begin[18:] + "synthetic-secret",
         end[:10],
-        end[10:] + suffix,
+        end[10:] + " GITHUB_TOKEN=synthetic-token\n" + suffix,
         "",
     ]
     running.stderr.read.side_effect = [
@@ -28,7 +55,7 @@ async def test_exec_output_pages_redacted_streams_and_evicts_old_entries(
 
     result = await project.ssh_exec("show output")
     output_id = result["output_id"]
-    visible = prefix + "[REDACTED PRIVATE KEY]" + suffix
+    visible = prefix + "[REDACTED PRIVATE KEY] GITHUB_TOKEN=[REDACTED]\n" + suffix
     assert "synthetic-secret" not in result["stdout"]
     assert result["stdout"].endswith(":tail")
     assert result["stderr"] == "diagnostic [REDACTED PRIVATE KEY]"

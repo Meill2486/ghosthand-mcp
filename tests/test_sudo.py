@@ -212,11 +212,15 @@ async def test_sudo_interrupted_after_release(remote, monkeypatch, failure, proc
         "ghosthand.sudo._approve_sudo", AsyncMock(return_value=b"synthetic")
     )
     released = asyncio.Event()
-    proc = process("partial")
+    proc = process("partial Bearer synthetic")
 
     async def open_process(command, **_):
         marker = shlex.split(command)[-3]
-        proc.stderr.read.side_effect = [*marker, ""]
+        proc.stderr.read.side_effect = [
+            *marker,
+            "-----BEGIN PRIVATE KEY-----synthetic",
+            "",
+        ]
         proc.stdin.write_eof.side_effect = released.set
         return proc
 
@@ -232,14 +236,16 @@ async def test_sudo_interrupted_after_release(remote, monkeypatch, failure, proc
     if failure == "timeout":
         result = await task
         assert result["error_code"] == "TIMEOUT" and result["exit_code"] is None
-        assert result["process_state"] == "unknown" and result["stdout"] == "partial"
+        assert result["process_state"] == "unknown"
+        assert result["stdout"] == "partial Bearer [REDACTED]"
+        assert result["stderr"] == "[REDACTED PRIVATE KEY]"
     elif failure == "disconnect":
         with pytest.raises(GhosthandError) as caught:
             await task
         assert caught.value.details["process_state"] == "unknown"
         assert caught.value.error_code == "CONNECTION_FAILED"
         assert (
-            caught.value.details["stdout"] == "partial"
+            caught.value.details["stdout"] == "partial Bearer [REDACTED]"
             and caught.value.details["exit_code"] is None
         )
     else:

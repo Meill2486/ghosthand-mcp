@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -61,7 +62,7 @@ def _summarize_result(name: str, payload: dict[str, Any]) -> str:
             f"total_lines={payload['total_lines']} sha256={payload['sha256']} "
             f"content_truncated={payload['content_truncated']}"
         )
-    if name == "ssh_write_file":
+    if name in ("ssh_write_file", "ssh_patch_file"):
         return (
             f"target={payload['target']} path={payload['path']} "
             f"bytes_written={payload['bytes_written']} sha256={payload['sha256']} "
@@ -75,11 +76,16 @@ class GhosthandMCP(FastMCP):
         self.project = project
         super().__init__("ghosthand-mcp", **kwargs)
 
-    async def call_tool(self, name: str, arguments: dict[str, Any]):  # type: ignore[override]
+    async def call_tool(self, name: str, arguments: dict[str, Any]):  # pyright: ignore[reportIncompatibleMethodOverride]
         try:
+            # FastMCP otherwise parses string arguments as JSON before model validation.
+            if name == "ssh_patch_file" and isinstance(arguments.get("edits"), str):
+                raise ValidationError.from_exception_data(
+                    name, [{"type": "list_type", "loc": ("edits",), "input": None}]
+                )
             result = await super().call_tool(name, arguments)
-        except ToolError as exc:
-            cause = exc.__cause__
+        except (ToolError, ValidationError) as exc:
+            cause = exc if isinstance(exc, ValidationError) else exc.__cause__
             if isinstance(cause, GhosthandError):
                 payload = cause.payload()
             elif isinstance(cause, ValidationError):
@@ -140,13 +146,14 @@ def create_server(project: SSHProject | None = None) -> FastMCP:
             await target._close()
 
     tools = []
-    functions = [
+    functions: list[Callable[..., Any]] = [
         target.ssh_exec,
         target.ssh_output,
         target.ssh_search,
         target.ssh_ls,
         target.ssh_read_file,
         target.ssh_write_file,
+        target.ssh_patch_file,
     ]
     if target.sudo_enabled:
         functions.append(target.ssh_sudo_exec)

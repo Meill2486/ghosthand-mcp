@@ -16,7 +16,7 @@ import anyio
 
 from . import sudo_prompt
 from .errors import RECONNECT_ERRORS, GhosthandError
-from .exec_output import OutputBuffer, collect_streams
+from .exec_output import RedactedOutputBuffer, collect_streams
 from .remote_exec import with_exec_details
 from .remote_files import relative_path, resolve_path
 
@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from .project import SSHProject
 
 
-async def _approve_sudo(review: dict) -> bytes:
+async def _approve_sudo(review: dict[str, Any]) -> bytes:
     if os.name != "nt":
         raise GhosthandError(
             "APPROVAL_UNAVAILABLE", "An interactive Windows desktop is required"
@@ -147,8 +147,8 @@ async def execute(
                 *argv,
             ]
         )
-        stdout = OutputBuffer(project.settings.output_limit)
-        stderr = OutputBuffer(project.settings.output_limit)
+        stdout = RedactedOutputBuffer(project.settings.output_limit)
+        stderr = RedactedOutputBuffer(project.settings.output_limit)
         process = None
 
         async def run():
@@ -182,7 +182,11 @@ async def execute(
         started = monotonic()
         timed_out = False
         try:
-            code = await asyncio.wait_for(run(), timeout)
+            try:
+                code = await asyncio.wait_for(run(), timeout)
+            finally:
+                stdout.append("", final=True)
+                stderr.append("", final=True)
         except asyncio.TimeoutError:
             timed_out, code = True, None
         except RECONNECT_ERRORS:
